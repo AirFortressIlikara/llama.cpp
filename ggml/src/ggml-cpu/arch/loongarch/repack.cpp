@@ -1,4 +1,8 @@
-#include <lasxintrin.h>
+#if defined(__loongarch_asx)
+#    include <lasxintrin.h>
+#elif defined(__loongarch_sx)
+#    include <lsxintrin.h>
+#endif
 
 #include <cstdint>
 #define GGML_COMMON_IMPL_CPP
@@ -55,6 +59,46 @@ static inline void lasx_decode_q4_K_scales(const uint8_t * scales, uint32_t * ou
         high                  = __lasx_xvor_v(high, __lasx_xvandi_b(nibble, 0x0f));
         __lasx_xvst(__lasx_xvilvl_w(high, low), out + i * 8, 0);
     }
+}
+#elif defined(__loongarch_sx)
+static inline void lsx_decode_q4_K_scales(const uint8_t * scales, uint32_t * out) {
+    static constexpr uint32_t kmask1 = 0x3f3f3f3f;
+    static constexpr uint32_t kmask2 = 0x0f0f0f0f;
+    static constexpr uint32_t kmask3 = 0x03030303;
+    for (int sb = 0; sb < 8; sb++) {
+        memcpy(out + sb * 4, scales + sb * 12, 12);
+        out[sb * 4 + 3]     = ((out[sb * 4 + 2] >> 4) & kmask2) | (((out[sb * 4 + 1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = out[sb * 4 + 1] & kmask1;
+        out[sb * 4 + 1]     = (out[sb * 4 + 2] & kmask2) | (((out[sb * 4 + 0] >> 6) & kmask3) << 4);
+        out[sb * 4 + 2]     = uaux;
+        out[sb * 4 + 0]    &= kmask1;
+    }
+}
+
+static inline void lsx_u8x8_to_i32x4x2(const void * p, __m128i & lo, __m128i & hi) {
+    const __m128i h16 = __lsx_vsllwil_h_b(__lsx_vldrepl_d(p, 0), 0);
+    lo                = __lsx_vsllwil_w_h(h16, 0);
+    hi                = __lsx_vexth_w_h(h16);
+}
+
+static inline __m128i lsx_q4_dot(__m128i dot, __m128i b_lo, __m128i b_hi, __m128i a_lo, __m128i a_hi) {
+    dot = __lsx_vmaddwev_h_b(dot, b_lo, a_lo);
+    dot = __lsx_vmaddwod_h_b(dot, b_lo, a_lo);
+    dot = __lsx_vmaddwev_h_b(dot, b_hi, a_hi);
+    return __lsx_vmaddwod_h_b(dot, b_hi, a_hi);
+}
+
+static inline __m128i lsx_q4_dot16(__m128i b_lo, __m128i b_hi, __m128i a_lo, __m128i a_hi) {
+    __m128i dot = __lsx_vmulwev_h_b(b_lo, a_lo);
+    dot         = __lsx_vmaddwod_h_b(dot, b_lo, a_lo);
+    dot         = __lsx_vmaddwev_h_b(dot, b_hi, a_hi);
+    return __lsx_vmaddwod_h_b(dot, b_hi, a_hi);
+}
+
+static inline __m128i lsx_q4_sum(__m128i cols_0_1, __m128i cols_2_3) {
+    cols_0_1 = __lsx_vhaddw_w_h(cols_0_1, cols_0_1);
+    cols_2_3 = __lsx_vhaddw_w_h(cols_2_3, cols_2_3);
+    return __lsx_vadd_w(__lsx_vpickev_w(cols_2_3, cols_0_1), __lsx_vpickod_w(cols_2_3, cols_0_1));
 }
 #endif
 
@@ -125,6 +169,45 @@ void ggml_quantize_mat_q8_0_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
         }
     }
 
+#elif defined(__loongarch_sx)
+    float   id[4];
+    __m128  srcv[4][8];
+    __m128  idvec[4];
+    const __m128i sign_bit = __lsx_vreplgr2vr_w(0x80000000);
+
+    for (int i = 0; i < nb; i++) {
+        for (int row_iter = 0; row_iter < 4; row_iter++) {
+            const float * row_ptr = x + row_iter * k + i * 32;
+            __m128        max_abs = (__m128) __lsx_vldi(0);
+            for (int j = 0; j < 8; j++) {
+                const __m128 v   = (__m128) __lsx_vld(row_ptr + j * 4, 0);
+                srcv[row_iter][j] = v;
+                max_abs           = __lsx_vfmax_s(max_abs, (__m128) __lsx_vandn_v(sign_bit, (__m128i) v));
+            }
+            max_abs = __lsx_vfmax_s(max_abs, (__m128) __lsx_vshuf4i_w((__m128i) max_abs, 0x4e));
+            max_abs = __lsx_vfmax_s(max_abs, (__m128) __lsx_vshuf4i_w((__m128i) max_abs, 0xb1));
+            const float max_scalar = ((v4f32) max_abs)[0];
+
+            const float d    = max_scalar / 127.f;
+            id[row_iter]     = (max_scalar != 0.0f) ? 127.f / max_scalar : 0.0f;
+            y[i].d[row_iter] = GGML_CPU_FP32_TO_FP16(d);
+            idvec[row_iter]  = (__m128) __lsx_vldrepl_w(id + row_iter, 0);
+        }
+
+        for (int j = 0; j < 4; j++) {
+            __m128i h[4];
+            for (int r = 0; r < 4; r++) {
+                const __m128i i_lo = __lsx_vftintrne_w_s(__lsx_vfmul_s(srcv[r][2 * j + 0], idvec[r]));
+                const __m128i i_hi = __lsx_vftintrne_w_s(__lsx_vfmul_s(srcv[r][2 * j + 1], idvec[r]));
+                h[r]               = __lsx_vssrani_h_w(i_hi, i_lo, 0);
+            }
+            const __m128i p01 = __lsx_vssrani_b_h(h[1], h[0], 0);
+            const __m128i p23 = __lsx_vssrani_b_h(h[3], h[2], 0);
+            __lsx_vst(p01, y[i].qs + 32 * j + 0, 0);
+            __lsx_vst(p23, y[i].qs + 32 * j + 16, 0);
+        }
+    }
+
 #else
     UNUSED(nb);
     UNUSED(y);
@@ -189,6 +272,48 @@ void ggml_gemv_q4_0_8x8_q8_0(int                        n,
             sumf             = __lasx_xvfmadd_s(dot, __lasx_xvfmul_s(a_d, b_d), sumf);
         }
         __lasx_xvst(sumf, s + x * 8, 0);
+    }
+#elif defined(__loongarch_sx)
+    assert(n % QK4_0 == 0);
+    assert(nc % 8 == 0);
+    assert(nr == 1);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const int          nb    = n / QK4_0;
+    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / 8; x++) {
+        const block_q4_0x8 * b_ptr   = (const block_q4_0x8 *) vx + x * nb;
+        __m128               sumf_lo = (__m128) __lsx_vldi(0);
+        __m128               sumf_hi = (__m128) __lsx_vldi(0);
+        for (int l = 0; l < nb; l++) {
+            __m128i sum01 = __lsx_vldi(0);
+            __m128i sum23 = __lsx_vldi(0);
+            __m128i sum45 = __lsx_vldi(0);
+            __m128i sum67 = __lsx_vldi(0);
+            for (int k = 0; k < 2; k++) {
+                const __m128i a_lo   = __lsx_vldrepl_d(a_ptr[l].qs + k * 8, 0);
+                const __m128i a_hi   = __lsx_vldrepl_d(a_ptr[l].qs + k * 8, 16);
+                const __m128i b01    = __lsx_vld(b_ptr[l].qs + k * 64, 0);
+                const __m128i b23    = __lsx_vld(b_ptr[l].qs + k * 64, 16);
+                const __m128i b45    = __lsx_vld(b_ptr[l].qs + k * 64, 32);
+                const __m128i b67    = __lsx_vld(b_ptr[l].qs + k * 64, 48);
+                sum01 = lsx_q4_dot(sum01, __lsx_vsrai_b(__lsx_vslli_b(b01, 4), 4), __lsx_vsrai_b(b01, 4), a_lo, a_hi);
+                sum23 = lsx_q4_dot(sum23, __lsx_vsrai_b(__lsx_vslli_b(b23, 4), 4), __lsx_vsrai_b(b23, 4), a_lo, a_hi);
+                sum45 = lsx_q4_dot(sum45, __lsx_vsrai_b(__lsx_vslli_b(b45, 4), 4), __lsx_vsrai_b(b45, 4), a_lo, a_hi);
+                sum67 = lsx_q4_dot(sum67, __lsx_vsrai_b(__lsx_vslli_b(b67, 4), 4), __lsx_vsrai_b(b67, 4), a_lo, a_hi);
+            }
+            const __m128  a_d    = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(&a_ptr[l].d, 0));
+            const __m128i b_d    = __lsx_vld(b_ptr[l].d, 0);
+            const __m128  b_d_lo = __lsx_vfcvtl_s_h(b_d);
+            const __m128  b_d_hi = __lsx_vfcvth_s_h(b_d);
+            const __m128  dot_lo = __lsx_vffint_s_w(lsx_q4_sum(sum01, sum23));
+            const __m128  dot_hi = __lsx_vffint_s_w(lsx_q4_sum(sum45, sum67));
+            sumf_lo              = __lsx_vfmadd_s(dot_lo, __lsx_vfmul_s(a_d, b_d_lo), sumf_lo);
+            sumf_hi              = __lsx_vfmadd_s(dot_hi, __lsx_vfmul_s(a_d, b_d_hi), sumf_hi);
+        }
+        __lsx_vst(sumf_lo, s + x * 8 + 0, 0);
+        __lsx_vst(sumf_hi, s + x * 8 + 4, 0);
     }
 #else
     ggml_gemv_q4_0_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
@@ -280,6 +405,86 @@ void ggml_gemm_q4_0_8x8_q8_0(int                        n,
             }
         }
     }
+#elif defined(__loongarch_sx)
+    assert(n % QK4_0 == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 8 == 0);
+
+    const int nb = n / QK4_0;
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + y * nb;
+        for (int x = 0; x < nc / 8; x++) {
+            const block_q4_0x8 * b_ptr = (const block_q4_0x8 *) vx + x * nb;
+            __m128               sumf_lo[4];
+            __m128               sumf_hi[4];
+            for (int m = 0; m < 4; m++) {
+                sumf_lo[m] = (__m128) __lsx_vldi(0);
+                sumf_hi[m] = (__m128) __lsx_vldi(0);
+            }
+            for (int l = 0; l < nb; l++) {
+                __m128i s01[4], s23[4], s45[4], s67[4];
+                for (int m = 0; m < 4; m++) {
+                    s01[m] = __lsx_vldi(0);
+                    s23[m] = __lsx_vldi(0);
+                    s45[m] = __lsx_vldi(0);
+                    s67[m] = __lsx_vldi(0);
+                }
+                for (int k = 0; k < 2; k++) {
+                    const __m128i a_lo01 = __lsx_vld(a_ptr[l].qs + k * 32, 0);
+                    const __m128i a_lo23 = __lsx_vld(a_ptr[l].qs + k * 32, 16);
+                    const __m128i a_hi01 = __lsx_vld(a_ptr[l].qs + k * 32, 64);
+                    const __m128i a_hi23 = __lsx_vld(a_ptr[l].qs + k * 32, 80);
+
+                    const __m128i av_lo[4] = {
+                        __lsx_vreplvei_d(a_lo01, 0),
+                        __lsx_vreplvei_d(a_lo01, 1),
+                        __lsx_vreplvei_d(a_lo23, 0),
+                        __lsx_vreplvei_d(a_lo23, 1),
+                    };
+                    const __m128i av_hi[4] = {
+                        __lsx_vreplvei_d(a_hi01, 0),
+                        __lsx_vreplvei_d(a_hi01, 1),
+                        __lsx_vreplvei_d(a_hi23, 0),
+                        __lsx_vreplvei_d(a_hi23, 1),
+                    };
+
+                    const __m128i b01    = __lsx_vld(b_ptr[l].qs + k * 64, 0);
+                    const __m128i b01_lo = __lsx_vsrai_b(__lsx_vslli_b(b01, 4), 4);
+                    const __m128i b01_hi = __lsx_vsrai_b(b01, 4);
+                    const __m128i b23    = __lsx_vld(b_ptr[l].qs + k * 64, 16);
+                    const __m128i b23_lo = __lsx_vsrai_b(__lsx_vslli_b(b23, 4), 4);
+                    const __m128i b23_hi = __lsx_vsrai_b(b23, 4);
+                    const __m128i b45    = __lsx_vld(b_ptr[l].qs + k * 64, 32);
+                    const __m128i b45_lo = __lsx_vsrai_b(__lsx_vslli_b(b45, 4), 4);
+                    const __m128i b45_hi = __lsx_vsrai_b(b45, 4);
+                    const __m128i b67    = __lsx_vld(b_ptr[l].qs + k * 64, 48);
+                    const __m128i b67_lo = __lsx_vsrai_b(__lsx_vslli_b(b67, 4), 4);
+                    const __m128i b67_hi = __lsx_vsrai_b(b67, 4);
+
+                    for (int m = 0; m < 4; m++) {
+                        s01[m] = lsx_q4_dot(s01[m], b01_lo, b01_hi, av_lo[m], av_hi[m]);
+                        s23[m] = lsx_q4_dot(s23[m], b23_lo, b23_hi, av_lo[m], av_hi[m]);
+                        s45[m] = lsx_q4_dot(s45[m], b45_lo, b45_hi, av_lo[m], av_hi[m]);
+                        s67[m] = lsx_q4_dot(s67[m], b67_lo, b67_hi, av_lo[m], av_hi[m]);
+                    }
+                }
+                const __m128i b_d    = __lsx_vld(b_ptr[l].d, 0);
+                const __m128  b_d_lo = __lsx_vfcvtl_s_h(b_d);
+                const __m128  b_d_hi = __lsx_vfcvth_s_h(b_d);
+                for (int m = 0; m < 4; m++) {
+                    const __m128 a_d    = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(a_ptr[l].d + m, 0));
+                    const __m128 dot_lo = __lsx_vffint_s_w(lsx_q4_sum(s01[m], s23[m]));
+                    const __m128 dot_hi = __lsx_vffint_s_w(lsx_q4_sum(s45[m], s67[m]));
+                    sumf_lo[m]          = __lsx_vfmadd_s(dot_lo, __lsx_vfmul_s(a_d, b_d_lo), sumf_lo[m]);
+                    sumf_hi[m]          = __lsx_vfmadd_s(dot_hi, __lsx_vfmul_s(a_d, b_d_hi), sumf_hi[m]);
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                __lsx_vst(sumf_lo[m], s + (y * 4 + m) * bs + x * 8 + 0, 0);
+                __lsx_vst(sumf_hi[m], s + (y * 4 + m) * bs + x * 8 + 4, 0);
+            }
+        }
+    }
 #else
     ggml_gemm_q4_0_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 #endif
@@ -302,6 +507,18 @@ static inline __m256i lasx_iq4_nl_dot(__m256i b_lo, __m256i b_hi, __m256i a_lo, 
 static inline __m256i lasx_iq4_nl_sum(__m256i cols_0_3, __m256i cols_4_7) {
     return __lasx_xvpermi_d(
         __lasx_xvadd_w(__lasx_xvpickev_w(cols_4_7, cols_0_3), __lasx_xvpickod_w(cols_4_7, cols_0_3)), 0xd8);
+}
+#elif defined(__loongarch_sx)
+static inline __m128i lsx_iq4_nl_dot(__m128i b_lo, __m128i b_hi, __m128i a_lo, __m128i a_hi) {
+    __m128i lo = __lsx_vmulwev_h_b(b_lo, a_lo);
+    __m128i hi = __lsx_vmulwev_h_b(b_hi, a_hi);
+    lo         = __lsx_vmaddwod_h_b(lo, b_lo, a_lo);
+    hi         = __lsx_vmaddwod_h_b(hi, b_hi, a_hi);
+    return __lsx_vadd_w(__lsx_vhaddw_w_h(lo, lo), __lsx_vhaddw_w_h(hi, hi));
+}
+
+static inline __m128i lsx_iq4_nl_sum(__m128i cols_0_1, __m128i cols_2_3) {
+    return __lsx_vadd_w(__lsx_vpickev_w(cols_2_3, cols_0_1), __lsx_vpickod_w(cols_2_3, cols_0_1));
 }
 #endif
 
@@ -346,6 +563,52 @@ void ggml_gemv_iq4_nl_8x8_q8_0(int                        n,
             sumf             = __lasx_xvfmadd_s(dot, __lasx_xvfmul_s(a_d, b_d), sumf);
         }
         __lasx_xvst(sumf, s + x * 8, 0);
+    }
+#elif defined(__loongarch_sx)
+    assert(n % QK4_NL == 0);
+    assert(nc % 8 == 0);
+    assert(nr == 1);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const int          nb     = n / QK4_NL;
+    const __m128i      values = __lsx_vld((const __m128i *) kvalues_iq4nl, 0);
+    const __m128i      m_0f   = __lsx_vreplgr2vr_b(0x0f);
+    const block_q8_0 * a_ptr  = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / 8; x++) {
+        const block_iq4_nlx8 * b_ptr   = (const block_iq4_nlx8 *) vx + x * nb;
+        __m128                 sumf_lo = (__m128) __lsx_vldi(0);
+        __m128                 sumf_hi = (__m128) __lsx_vldi(0);
+        for (int l = 0; l < nb; l++) {
+            __m128i sum01 = __lsx_vldi(0);
+            __m128i sum23 = __lsx_vldi(0);
+            __m128i sum45 = __lsx_vldi(0);
+            __m128i sum67 = __lsx_vldi(0);
+            for (int k = 0; k < 2; k++) {
+                const __m128i a_lo  = __lsx_vldrepl_d(a_ptr[l].qs + k * 8, 0);
+                const __m128i a_hi  = __lsx_vldrepl_d(a_ptr[l].qs + k * 8, 16);
+                const __m128i b01   = __lsx_vld(b_ptr[l].qs + k * 64, 0);
+                const __m128i b23   = __lsx_vld(b_ptr[l].qs + k * 64, 16);
+                const __m128i b45   = __lsx_vld(b_ptr[l].qs + k * 64, 32);
+                const __m128i b67   = __lsx_vld(b_ptr[l].qs + k * 64, 48);
+                sum01               = __lsx_vadd_w(sum01, lsx_iq4_nl_dot(__lsx_vshuf_b(values, values, __lsx_vand_v(b01, m_0f)),
+                                                                           __lsx_vshuf_b(values, values, __lsx_vsrli_b(b01, 4)), a_lo, a_hi));
+                sum23               = __lsx_vadd_w(sum23, lsx_iq4_nl_dot(__lsx_vshuf_b(values, values, __lsx_vand_v(b23, m_0f)),
+                                                                           __lsx_vshuf_b(values, values, __lsx_vsrli_b(b23, 4)), a_lo, a_hi));
+                sum45               = __lsx_vadd_w(sum45, lsx_iq4_nl_dot(__lsx_vshuf_b(values, values, __lsx_vand_v(b45, m_0f)),
+                                                                           __lsx_vshuf_b(values, values, __lsx_vsrli_b(b45, 4)), a_lo, a_hi));
+                sum67               = __lsx_vadd_w(sum67, lsx_iq4_nl_dot(__lsx_vshuf_b(values, values, __lsx_vand_v(b67, m_0f)),
+                                                                           __lsx_vshuf_b(values, values, __lsx_vsrli_b(b67, 4)), a_lo, a_hi));
+            }
+            const __m128  a_d    = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(&a_ptr[l].d, 0));
+            const __m128i b_d    = __lsx_vld(b_ptr[l].d, 0);
+            const __m128  dot_lo = __lsx_vffint_s_w(lsx_iq4_nl_sum(sum01, sum23));
+            const __m128  dot_hi = __lsx_vffint_s_w(lsx_iq4_nl_sum(sum45, sum67));
+            sumf_lo              = __lsx_vfmadd_s(dot_lo, __lsx_vfmul_s(a_d, __lsx_vfcvtl_s_h(b_d)), sumf_lo);
+            sumf_hi              = __lsx_vfmadd_s(dot_hi, __lsx_vfmul_s(a_d, __lsx_vfcvth_s_h(b_d)), sumf_hi);
+        }
+        __lsx_vst(sumf_lo, s + x * 8 + 0, 0);
+        __lsx_vst(sumf_hi, s + x * 8 + 4, 0);
     }
 #else
     ggml_gemv_iq4_nl_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
@@ -440,6 +703,82 @@ void ggml_gemm_iq4_nl_8x8_q8_0(int                        n,
             }
         }
     }
+#elif defined(__loongarch_sx)
+    assert(n % QK4_NL == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 8 == 0);
+
+    const int     nb     = n / QK4_NL;
+    const __m128i values = __lsx_vld((const __m128i *) kvalues_iq4nl, 0);
+    const __m128i m_0f   = __lsx_vreplgr2vr_b(0x0f);
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + y * nb;
+        for (int x = 0; x < nc / 8; x++) {
+            const block_iq4_nlx8 * b_ptr = (const block_iq4_nlx8 *) vx + x * nb;
+            __m128                 sumf_lo[4], sumf_hi[4];
+            for (int m = 0; m < 4; m++) {
+                sumf_lo[m] = (__m128) __lsx_vldi(0);
+                sumf_hi[m] = (__m128) __lsx_vldi(0);
+            }
+            for (int l = 0; l < nb; l++) {
+                __m128i s01[4], s23[4], s45[4], s67[4];
+                for (int m = 0; m < 4; m++) {
+                    s01[m] = __lsx_vldi(0);
+                    s23[m] = __lsx_vldi(0);
+                    s45[m] = __lsx_vldi(0);
+                    s67[m] = __lsx_vldi(0);
+                }
+                for (int k = 0; k < 2; k++) {
+                    const __m128i a_lo01 = __lsx_vld(a_ptr[l].qs + k * 32, 0);
+                    const __m128i a_lo23 = __lsx_vld(a_ptr[l].qs + k * 32, 16);
+                    const __m128i a_hi01 = __lsx_vld(a_ptr[l].qs + k * 32, 64);
+                    const __m128i a_hi23 = __lsx_vld(a_ptr[l].qs + k * 32, 80);
+                    const __m128i av_lo[4] = {
+                        __lsx_vreplvei_d(a_lo01, 0), __lsx_vreplvei_d(a_lo01, 1),
+                        __lsx_vreplvei_d(a_lo23, 0), __lsx_vreplvei_d(a_lo23, 1),
+                    };
+                    const __m128i av_hi[4] = {
+                        __lsx_vreplvei_d(a_hi01, 0), __lsx_vreplvei_d(a_hi01, 1),
+                        __lsx_vreplvei_d(a_hi23, 0), __lsx_vreplvei_d(a_hi23, 1),
+                    };
+
+                    const __m128i b01   = __lsx_vld(b_ptr[l].qs + k * 64, 0);
+                    const __m128i b01_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b01, m_0f));
+                    const __m128i b01_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b01, 4));
+                    const __m128i b23   = __lsx_vld(b_ptr[l].qs + k * 64, 16);
+                    const __m128i b23_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b23, m_0f));
+                    const __m128i b23_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b23, 4));
+                    const __m128i b45   = __lsx_vld(b_ptr[l].qs + k * 64, 32);
+                    const __m128i b45_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b45, m_0f));
+                    const __m128i b45_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b45, 4));
+                    const __m128i b67   = __lsx_vld(b_ptr[l].qs + k * 64, 48);
+                    const __m128i b67_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b67, m_0f));
+                    const __m128i b67_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b67, 4));
+
+                    for (int m = 0; m < 4; m++) {
+                        s01[m] = __lsx_vadd_w(s01[m], lsx_iq4_nl_dot(b01_l, b01_h, av_lo[m], av_hi[m]));
+                        s23[m] = __lsx_vadd_w(s23[m], lsx_iq4_nl_dot(b23_l, b23_h, av_lo[m], av_hi[m]));
+                        s45[m] = __lsx_vadd_w(s45[m], lsx_iq4_nl_dot(b45_l, b45_h, av_lo[m], av_hi[m]));
+                        s67[m] = __lsx_vadd_w(s67[m], lsx_iq4_nl_dot(b67_l, b67_h, av_lo[m], av_hi[m]));
+                    }
+                }
+                const __m128i b_d    = __lsx_vld(b_ptr[l].d, 0);
+                const __m128  b_d_lo = __lsx_vfcvtl_s_h(b_d);
+                const __m128  b_d_hi = __lsx_vfcvth_s_h(b_d);
+                for (int m = 0; m < 4; m++) {
+                    const __m128 a_d    = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(a_ptr[l].d + m, 0));
+                    const __m128 dot_lo = __lsx_vffint_s_w(lsx_iq4_nl_sum(s01[m], s23[m]));
+                    const __m128 dot_hi = __lsx_vffint_s_w(lsx_iq4_nl_sum(s45[m], s67[m]));
+                    sumf_lo[m]          = __lsx_vfmadd_s(dot_lo, __lsx_vfmul_s(a_d, b_d_lo), sumf_lo[m]);
+                    sumf_hi[m]          = __lsx_vfmadd_s(dot_hi, __lsx_vfmul_s(a_d, b_d_hi), sumf_hi[m]);
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                __lsx_vst(sumf_lo[m], s + (y * 4 + m) * bs + x * 8 + 0, 0);
+                __lsx_vst(sumf_hi[m], s + (y * 4 + m) * bs + x * 8 + 4, 0);
+            }
+        }
+    }
 #else
     ggml_gemm_iq4_nl_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 #endif
@@ -504,6 +843,51 @@ void ggml_gemv_q4_1_8x8_q8_1(int                        n,
             sumf             = __lasx_xvfmadd_s(a_s, b_m, sumf);
         }
         __lasx_xvst(sumf, s + x * 8, 0);
+    }
+#elif defined(__loongarch_sx)
+    assert(n % QK4_1 == 0);
+    assert(nc % 8 == 0);
+    assert(nr == 1);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const int          nb    = n / QK4_1;
+    const __m128i      m_0f  = __lsx_vreplgr2vr_b(0x0f);
+    const block_q8_1 * a_ptr = (const block_q8_1 *) vy;
+    for (int x = 0; x < nc / 8; x++) {
+        const block_q4_1x8 * b_ptr   = (const block_q4_1x8 *) vx + x * nb;
+        __m128               sumf_lo = (__m128) __lsx_vldi(0);
+        __m128               sumf_hi = (__m128) __lsx_vldi(0);
+        for (int l = 0; l < nb; l++) {
+            __m128i sum01 = __lsx_vldi(0);
+            __m128i sum23 = __lsx_vldi(0);
+            __m128i sum45 = __lsx_vldi(0);
+            __m128i sum67 = __lsx_vldi(0);
+            for (int k = 0; k < 2; k++) {
+                const __m128i a_lo = __lsx_vldrepl_d(a_ptr[l].qs + k * 8, 0);
+                const __m128i a_hi = __lsx_vldrepl_d(a_ptr[l].qs + k * 8, 16);
+                const __m128i b01  = __lsx_vld(b_ptr[l].qs + k * 64, 0);
+                const __m128i b23  = __lsx_vld(b_ptr[l].qs + k * 64, 16);
+                const __m128i b45  = __lsx_vld(b_ptr[l].qs + k * 64, 32);
+                const __m128i b67  = __lsx_vld(b_ptr[l].qs + k * 64, 48);
+                sum01              = __lsx_vadd_h(sum01, lsx_q4_dot16(__lsx_vand_v(b01, m_0f), __lsx_vsrli_b(b01, 4), a_lo, a_hi));
+                sum23              = __lsx_vadd_h(sum23, lsx_q4_dot16(__lsx_vand_v(b23, m_0f), __lsx_vsrli_b(b23, 4), a_lo, a_hi));
+                sum45              = __lsx_vadd_h(sum45, lsx_q4_dot16(__lsx_vand_v(b45, m_0f), __lsx_vsrli_b(b45, 4), a_lo, a_hi));
+                sum67              = __lsx_vadd_h(sum67, lsx_q4_dot16(__lsx_vand_v(b67, m_0f), __lsx_vsrli_b(b67, 4), a_lo, a_hi));
+            }
+            const __m128  a_d    = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(&a_ptr[l].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.d, 0));
+            const __m128i b_d    = __lsx_vld(b_ptr[l].d, 0);
+            const __m128  a_s    = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(&a_ptr[l].GGML_COMMON_AGGR_U.GGML_COMMON_AGGR_S.s, 0));
+            const __m128i b_m    = __lsx_vld(b_ptr[l].m, 0);
+            const __m128  dot_lo = __lsx_vffint_s_w(lsx_q4_sum(sum01, sum23));
+            const __m128  dot_hi = __lsx_vffint_s_w(lsx_q4_sum(sum45, sum67));
+            sumf_lo              = __lsx_vfmadd_s(dot_lo, __lsx_vfmul_s(a_d, __lsx_vfcvtl_s_h(b_d)), sumf_lo);
+            sumf_hi              = __lsx_vfmadd_s(dot_hi, __lsx_vfmul_s(a_d, __lsx_vfcvth_s_h(b_d)), sumf_hi);
+            sumf_lo              = __lsx_vfmadd_s(a_s, __lsx_vfcvtl_s_h(b_m), sumf_lo);
+            sumf_hi              = __lsx_vfmadd_s(a_s, __lsx_vfcvth_s_h(b_m), sumf_hi);
+        }
+        __lsx_vst(sumf_lo, s + x * 8 + 0, 0);
+        __lsx_vst(sumf_hi, s + x * 8 + 4, 0);
     }
 #else
     ggml_gemv_q4_1_8x8_q8_1_generic(n, s, bs, vx, vy, nr, nc);
@@ -606,6 +990,84 @@ void ggml_gemm_q4_1_8x8_q8_1(int                        n,
             }
         }
     }
+#elif defined(__loongarch_sx)
+    assert(n % QK4_1 == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 8 == 0);
+
+    const int     nb   = n / QK4_1;
+    const __m128i m_0f = __lsx_vreplgr2vr_b(0x0f);
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_1x4 * a_ptr = (const block_q8_1x4 *) vy + y * nb;
+        for (int x = 0; x < nc / 8; x++) {
+            const block_q4_1x8 * b_ptr = (const block_q4_1x8 *) vx + x * nb;
+            __m128               sumf_lo[4], sumf_hi[4];
+            for (int m = 0; m < 4; m++) {
+                sumf_lo[m] = (__m128) __lsx_vldi(0);
+                sumf_hi[m] = (__m128) __lsx_vldi(0);
+            }
+            for (int l = 0; l < nb; l++) {
+                __m128i s01[4], s23[4], s45[4], s67[4];
+                for (int m = 0; m < 4; m++) {
+                    s01[m] = __lsx_vldi(0);
+                    s23[m] = __lsx_vldi(0);
+                    s45[m] = __lsx_vldi(0);
+                    s67[m] = __lsx_vldi(0);
+                }
+                for (int k = 0; k < 2; k++) {
+                    const __m128i a_lo01 = __lsx_vld(a_ptr[l].qs + k * 32, 0);
+                    const __m128i a_lo23 = __lsx_vld(a_ptr[l].qs + k * 32, 16);
+                    const __m128i a_hi01 = __lsx_vld(a_ptr[l].qs + k * 32, 64);
+                    const __m128i a_hi23 = __lsx_vld(a_ptr[l].qs + k * 32, 80);
+                    const __m128i av_lo[4] = {
+                        __lsx_vreplvei_d(a_lo01, 0), __lsx_vreplvei_d(a_lo01, 1),
+                        __lsx_vreplvei_d(a_lo23, 0), __lsx_vreplvei_d(a_lo23, 1),
+                    };
+                    const __m128i av_hi[4] = {
+                        __lsx_vreplvei_d(a_hi01, 0), __lsx_vreplvei_d(a_hi01, 1),
+                        __lsx_vreplvei_d(a_hi23, 0), __lsx_vreplvei_d(a_hi23, 1),
+                    };
+
+                    const __m128i b01 = __lsx_vld(b_ptr[l].qs + k * 64, 0);
+                    const __m128i b23 = __lsx_vld(b_ptr[l].qs + k * 64, 16);
+                    const __m128i b45 = __lsx_vld(b_ptr[l].qs + k * 64, 32);
+                    const __m128i b67 = __lsx_vld(b_ptr[l].qs + k * 64, 48);
+
+                    const __m128i b01_l = __lsx_vand_v(b01, m_0f), b01_h = __lsx_vsrli_b(b01, 4);
+                    const __m128i b23_l = __lsx_vand_v(b23, m_0f), b23_h = __lsx_vsrli_b(b23, 4);
+                    const __m128i b45_l = __lsx_vand_v(b45, m_0f), b45_h = __lsx_vsrli_b(b45, 4);
+                    const __m128i b67_l = __lsx_vand_v(b67, m_0f), b67_h = __lsx_vsrli_b(b67, 4);
+
+                    for (int m = 0; m < 4; m++) {
+                        s01[m] = __lsx_vadd_h(s01[m], lsx_q4_dot16(b01_l, b01_h, av_lo[m], av_hi[m]));
+                        s23[m] = __lsx_vadd_h(s23[m], lsx_q4_dot16(b23_l, b23_h, av_lo[m], av_hi[m]));
+                        s45[m] = __lsx_vadd_h(s45[m], lsx_q4_dot16(b45_l, b45_h, av_lo[m], av_hi[m]));
+                        s67[m] = __lsx_vadd_h(s67[m], lsx_q4_dot16(b67_l, b67_h, av_lo[m], av_hi[m]));
+                    }
+                }
+                const __m128i b_m    = __lsx_vld(b_ptr[l].m, 0);
+                const __m128  b_m_lo = __lsx_vfcvtl_s_h(b_m);
+                const __m128  b_m_hi = __lsx_vfcvth_s_h(b_m);
+                const __m128i b_d    = __lsx_vld(b_ptr[l].d, 0);
+                const __m128  b_d_lo = __lsx_vfcvtl_s_h(b_d);
+                const __m128  b_d_hi = __lsx_vfcvth_s_h(b_d);
+                for (int m = 0; m < 4; m++) {
+                    const __m128 a_d    = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(a_ptr[l].d + m, 0));
+                    const __m128 a_s    = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(a_ptr[l].s + m, 0));
+                    const __m128 dot_lo = __lsx_vffint_s_w(lsx_q4_sum(s01[m], s23[m]));
+                    const __m128 dot_hi = __lsx_vffint_s_w(lsx_q4_sum(s45[m], s67[m]));
+                    sumf_lo[m]          = __lsx_vfmadd_s(dot_lo, __lsx_vfmul_s(a_d, b_d_lo), sumf_lo[m]);
+                    sumf_hi[m]          = __lsx_vfmadd_s(dot_hi, __lsx_vfmul_s(a_d, b_d_hi), sumf_hi[m]);
+                    sumf_lo[m]          = __lsx_vfmadd_s(a_s, b_m_lo, sumf_lo[m]);
+                    sumf_hi[m]          = __lsx_vfmadd_s(a_s, b_m_hi, sumf_hi[m]);
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                __lsx_vst(sumf_lo[m], s + (y * 4 + m) * bs + x * 8 + 0, 0);
+                __lsx_vst(sumf_hi[m], s + (y * 4 + m) * bs + x * 8 + 4, 0);
+            }
+        }
+    }
 #else
     ggml_gemm_q4_1_8x8_q8_1_generic(n, s, bs, vx, vy, nr, nc);
 #endif
@@ -663,6 +1125,43 @@ static inline __m256i lasx_fp4_sum(__m256i cols_0_3, __m256i cols_4_7) {
     return __lasx_xvpermi_d(
         __lasx_xvadd_w(__lasx_xvpickev_w(cols_4_7, cols_0_3), __lasx_xvpickod_w(cols_4_7, cols_0_3)), 0xd8);
 }
+#elif defined(__loongarch_sx)
+static inline void lsx_fp4_scale_bytes(const uint8_t * scales, __m128i & lo, __m128i & hi) {
+    const __m128i h = __lsx_vsllwil_hu_bu(__lsx_vldrepl_d(scales, 0), 0);
+    lo              = __lsx_vsllwil_wu_hu(h, 0);
+    hi              = __lsx_vexth_wu_hu(h);
+}
+
+static inline __m128 lsx_mxfp4_scales_4(const __m128i e) {
+    const __m128i normal    = __lsx_vslli_w(__lsx_vsub_w(e, __lsx_vreplgr2vr_w(1)), 23);
+    const __m128i subnormal = __lsx_vsll_w(__lsx_vreplgr2vr_w(0x00200000), e);
+    return (__m128) __lsx_vbitsel_v(normal, subnormal, __lsx_vslti_w(e, 2));
+}
+
+static inline void lsx_mxfp4_scales(const uint8_t * scales, __m128 & lo, __m128 & hi) {
+    __m128i e_lo, e_hi;
+    lsx_fp4_scale_bytes(scales, e_lo, e_hi);
+    lo = lsx_mxfp4_scales_4(e_lo);
+    hi = lsx_mxfp4_scales_4(e_hi);
+}
+
+static inline __m128 lsx_nvfp4_scales_4(const __m128i e) {
+    const __m128i exponent_bits = __lsx_vandi_b(e, 0x78);
+    const __m128i mantissa      = __lsx_vandi_b(e, 7);
+    const __m128i normal =
+        __lsx_vadd_w(__lsx_vslli_w(__lsx_vandi_b(e, 0x7f), 20), __lsx_vreplgr2vr_w(0x3b800000));
+    const __m128  subnormal = __lsx_vfmul_s(__lsx_vffint_s_w(mantissa), (__m128) __lsx_vreplgr2vr_w(0x3a800000));
+    const __m128i bits      = __lsx_vbitsel_v(normal, (__m128i) subnormal, __lsx_vseqi_w(exponent_bits, 0));
+    const __m128i invalid   = __lsx_vseq_w(e, __lsx_vreplgr2vr_w(0x7f));
+    return (__m128) __lsx_vandn_v(invalid, bits);
+}
+
+static inline void lsx_nvfp4_scales(const uint8_t * scales, __m128 & lo, __m128 & hi) {
+    __m128i e_lo, e_hi;
+    lsx_fp4_scale_bytes(scales, e_lo, e_hi);
+    lo = lsx_nvfp4_scales_4(e_lo);
+    hi = lsx_nvfp4_scales_4(e_hi);
+}
 #endif
 
 void ggml_gemv_mxfp4_8x8_q8_0(int                        n,
@@ -706,6 +1205,53 @@ void ggml_gemv_mxfp4_8x8_q8_0(int                        n,
             sumf             = __lasx_xvfmadd_s(dot, __lasx_xvfmul_s(a_d, b_d), sumf);
         }
         __lasx_xvst(sumf, s + x * 8, 0);
+    }
+#elif defined(__loongarch_sx)
+    assert(n % QK_MXFP4 == 0);
+    assert(nc % 8 == 0);
+    assert(nr == 1);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const __m128i      values = __lsx_vld((const __m128i *) kvalues_mxfp4, 0);
+    const __m128i      m_0f   = __lsx_vreplgr2vr_b(0x0f);
+    const int          nb     = n / QK_MXFP4;
+    const block_q8_0 * a_ptr  = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / 8; x++) {
+        const block_mxfp4x8 * b_ptr   = (const block_mxfp4x8 *) vx + x * nb;
+        __m128                sumf_lo = (__m128) __lsx_vldi(0);
+        __m128                sumf_hi = (__m128) __lsx_vldi(0);
+        for (int l = 0; l < nb; l++) {
+            __m128i sum01 = __lsx_vldi(0);
+            __m128i sum23 = __lsx_vldi(0);
+            __m128i sum45 = __lsx_vldi(0);
+            __m128i sum67 = __lsx_vldi(0);
+            for (int k = 0; k < 2; k++) {
+                const __m128i a_lo  = __lsx_vldrepl_d(a_ptr[l].qs + k * 8, 0);
+                const __m128i a_hi  = __lsx_vldrepl_d(a_ptr[l].qs + k * 8, 16);
+                const __m128i b01   = __lsx_vld(b_ptr[l].qs + k * 64, 0);
+                const __m128i b23   = __lsx_vld(b_ptr[l].qs + k * 64, 16);
+                const __m128i b45   = __lsx_vld(b_ptr[l].qs + k * 64, 32);
+                const __m128i b67   = __lsx_vld(b_ptr[l].qs + k * 64, 48);
+                sum01               = lsx_q4_dot(sum01, __lsx_vshuf_b(values, values, __lsx_vand_v(b01, m_0f)),
+                                                 __lsx_vshuf_b(values, values, __lsx_vsrli_b(b01, 4)), a_lo, a_hi);
+                sum23               = lsx_q4_dot(sum23, __lsx_vshuf_b(values, values, __lsx_vand_v(b23, m_0f)),
+                                                 __lsx_vshuf_b(values, values, __lsx_vsrli_b(b23, 4)), a_lo, a_hi);
+                sum45               = lsx_q4_dot(sum45, __lsx_vshuf_b(values, values, __lsx_vand_v(b45, m_0f)),
+                                                 __lsx_vshuf_b(values, values, __lsx_vsrli_b(b45, 4)), a_lo, a_hi);
+                sum67               = lsx_q4_dot(sum67, __lsx_vshuf_b(values, values, __lsx_vand_v(b67, m_0f)),
+                                                 __lsx_vshuf_b(values, values, __lsx_vsrli_b(b67, 4)), a_lo, a_hi);
+            }
+            const __m128 a_d = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(&a_ptr[l].d, 0));
+            __m128       b_d_lo, b_d_hi;
+            lsx_mxfp4_scales(b_ptr[l].e, b_d_lo, b_d_hi);
+            const __m128 dot_lo = __lsx_vffint_s_w(lsx_q4_sum(sum01, sum23));
+            const __m128 dot_hi = __lsx_vffint_s_w(lsx_q4_sum(sum45, sum67));
+            sumf_lo             = __lsx_vfmadd_s(dot_lo, __lsx_vfmul_s(a_d, b_d_lo), sumf_lo);
+            sumf_hi             = __lsx_vfmadd_s(dot_hi, __lsx_vfmul_s(a_d, b_d_hi), sumf_hi);
+        }
+        __lsx_vst(sumf_lo, s + x * 8 + 0, 0);
+        __lsx_vst(sumf_hi, s + x * 8 + 4, 0);
     }
 #else
     ggml_gemv_mxfp4_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
@@ -798,6 +1344,81 @@ void ggml_gemm_mxfp4_8x8_q8_0(int                        n,
             }
         }
     }
+#elif defined(__loongarch_sx)
+    assert(n % QK_MXFP4 == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 8 == 0);
+
+    const __m128i values = __lsx_vld((const __m128i *) kvalues_mxfp4, 0);
+    const __m128i m_0f   = __lsx_vreplgr2vr_b(0x0f);
+    const int     nb     = n / QK_MXFP4;
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_0x4 * a_ptr = (const block_q8_0x4 *) vy + y * nb;
+        for (int x = 0; x < nc / 8; x++) {
+            const block_mxfp4x8 * b_ptr = (const block_mxfp4x8 *) vx + x * nb;
+            __m128                sumf_lo[4], sumf_hi[4];
+            for (int m = 0; m < 4; m++) {
+                sumf_lo[m] = (__m128) __lsx_vldi(0);
+                sumf_hi[m] = (__m128) __lsx_vldi(0);
+            }
+            for (int l = 0; l < nb; l++) {
+                __m128i s01[4], s23[4], s45[4], s67[4];
+                for (int m = 0; m < 4; m++) {
+                    s01[m] = __lsx_vldi(0);
+                    s23[m] = __lsx_vldi(0);
+                    s45[m] = __lsx_vldi(0);
+                    s67[m] = __lsx_vldi(0);
+                }
+                for (int k = 0; k < 2; k++) {
+                    const __m128i a_lo01 = __lsx_vld(a_ptr[l].qs + k * 32, 0);
+                    const __m128i a_lo23 = __lsx_vld(a_ptr[l].qs + k * 32, 16);
+                    const __m128i a_hi01 = __lsx_vld(a_ptr[l].qs + k * 32, 64);
+                    const __m128i a_hi23 = __lsx_vld(a_ptr[l].qs + k * 32, 80);
+                    const __m128i av_lo[4] = {
+                        __lsx_vreplvei_d(a_lo01, 0), __lsx_vreplvei_d(a_lo01, 1),
+                        __lsx_vreplvei_d(a_lo23, 0), __lsx_vreplvei_d(a_lo23, 1),
+                    };
+                    const __m128i av_hi[4] = {
+                        __lsx_vreplvei_d(a_hi01, 0), __lsx_vreplvei_d(a_hi01, 1),
+                        __lsx_vreplvei_d(a_hi23, 0), __lsx_vreplvei_d(a_hi23, 1),
+                    };
+
+                    const __m128i b01   = __lsx_vld(b_ptr[l].qs + k * 64, 0);
+                    const __m128i b01_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b01, m_0f));
+                    const __m128i b01_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b01, 4));
+                    const __m128i b23   = __lsx_vld(b_ptr[l].qs + k * 64, 16);
+                    const __m128i b23_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b23, m_0f));
+                    const __m128i b23_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b23, 4));
+                    const __m128i b45   = __lsx_vld(b_ptr[l].qs + k * 64, 32);
+                    const __m128i b45_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b45, m_0f));
+                    const __m128i b45_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b45, 4));
+                    const __m128i b67   = __lsx_vld(b_ptr[l].qs + k * 64, 48);
+                    const __m128i b67_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b67, m_0f));
+                    const __m128i b67_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b67, 4));
+
+                    for (int m = 0; m < 4; m++) {
+                        s01[m] = lsx_q4_dot(s01[m], b01_l, b01_h, av_lo[m], av_hi[m]);
+                        s23[m] = lsx_q4_dot(s23[m], b23_l, b23_h, av_lo[m], av_hi[m]);
+                        s45[m] = lsx_q4_dot(s45[m], b45_l, b45_h, av_lo[m], av_hi[m]);
+                        s67[m] = lsx_q4_dot(s67[m], b67_l, b67_h, av_lo[m], av_hi[m]);
+                    }
+                }
+                __m128 b_d_lo, b_d_hi;
+                lsx_mxfp4_scales(b_ptr[l].e, b_d_lo, b_d_hi);
+                for (int m = 0; m < 4; m++) {
+                    const __m128 a_d    = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(a_ptr[l].d + m, 0));
+                    const __m128 dot_lo = __lsx_vffint_s_w(lsx_q4_sum(s01[m], s23[m]));
+                    const __m128 dot_hi = __lsx_vffint_s_w(lsx_q4_sum(s45[m], s67[m]));
+                    sumf_lo[m]          = __lsx_vfmadd_s(dot_lo, __lsx_vfmul_s(a_d, b_d_lo), sumf_lo[m]);
+                    sumf_hi[m]          = __lsx_vfmadd_s(dot_hi, __lsx_vfmul_s(a_d, b_d_hi), sumf_hi[m]);
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                __lsx_vst(sumf_lo[m], s + (y * 4 + m) * bs + x * 8 + 0, 0);
+                __lsx_vst(sumf_hi[m], s + (y * 4 + m) * bs + x * 8 + 4, 0);
+            }
+        }
+    }
 #else
     ggml_gemm_mxfp4_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 #endif
@@ -841,6 +1462,47 @@ void ggml_gemv_nvfp4_8x8_q8_0(int                        n,
             }
         }
         __lasx_xvst(sumf, s + x * 8, 0);
+    }
+#elif defined(__loongarch_sx)
+    assert(n % QK_NVFP4 == 0);
+    assert(nc % 8 == 0);
+    assert(nr == 1);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const int     nb     = n / QK_NVFP4;
+    const __m128i values = __lsx_vld((const __m128i *) kvalues_mxfp4, 0);
+    const __m128i m_0f   = __lsx_vreplgr2vr_b(0x0f);
+    for (int x = 0; x < nc / 8; x++) {
+        const block_nvfp4x8 * b_ptr   = (const block_nvfp4x8 *) vx + x * nb;
+        __m128                sumf_lo = (__m128) __lsx_vldi(0);
+        __m128                sumf_hi = (__m128) __lsx_vldi(0);
+        for (int l = 0; l < nb; l++) {
+            for (int sb = 0; sb < QK_NVFP4 / QK_NVFP4_SUB; sb++) {
+                const block_q8_0 & a     = ((const block_q8_0 *) vy)[l * 2 + sb / 2];
+                const __m128i      a_lo  = __lsx_vldrepl_d(a.qs + (sb % 2) * 16, 0);
+                const __m128i      a_hi  = __lsx_vldrepl_d(a.qs + (sb % 2) * 16, 8);
+                const __m128i      b01   = __lsx_vld(b_ptr[l].qs + sb * 64, 0);
+                const __m128i      b23   = __lsx_vld(b_ptr[l].qs + sb * 64, 16);
+                const __m128i      b45   = __lsx_vld(b_ptr[l].qs + sb * 64, 32);
+                const __m128i      b67   = __lsx_vld(b_ptr[l].qs + sb * 64, 48);
+                const __m128i      sum01 = lsx_q4_dot16(__lsx_vshuf_b(values, values, __lsx_vand_v(b01, m_0f)),
+                                                        __lsx_vshuf_b(values, values, __lsx_vsrli_b(b01, 4)), a_lo, a_hi);
+                const __m128i      sum23 = lsx_q4_dot16(__lsx_vshuf_b(values, values, __lsx_vand_v(b23, m_0f)),
+                                                        __lsx_vshuf_b(values, values, __lsx_vsrli_b(b23, 4)), a_lo, a_hi);
+                const __m128i      sum45 = lsx_q4_dot16(__lsx_vshuf_b(values, values, __lsx_vand_v(b45, m_0f)),
+                                                        __lsx_vshuf_b(values, values, __lsx_vsrli_b(b45, 4)), a_lo, a_hi);
+                const __m128i      sum67 = lsx_q4_dot16(__lsx_vshuf_b(values, values, __lsx_vand_v(b67, m_0f)),
+                                                        __lsx_vshuf_b(values, values, __lsx_vsrli_b(b67, 4)), a_lo, a_hi);
+                const __m128       a_d   = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(&a.d, 0));
+                __m128             b_d_lo, b_d_hi;
+                lsx_nvfp4_scales(b_ptr[l].d[sb], b_d_lo, b_d_hi);
+                sumf_lo = __lsx_vfmadd_s(__lsx_vffint_s_w(lsx_q4_sum(sum01, sum23)), __lsx_vfmul_s(a_d, b_d_lo), sumf_lo);
+                sumf_hi = __lsx_vfmadd_s(__lsx_vffint_s_w(lsx_q4_sum(sum45, sum67)), __lsx_vfmul_s(a_d, b_d_hi), sumf_hi);
+            }
+        }
+        __lsx_vst(sumf_lo, s + x * 8 + 0, 0);
+        __lsx_vst(sumf_hi, s + x * 8 + 4, 0);
     }
 #else
     ggml_gemv_nvfp4_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
@@ -962,6 +1624,71 @@ void ggml_gemm_nvfp4_8x8_q8_0(int                        n,
     if (nr > 0) {
         lasx_gemm_nvfp4<1>(n, s, bs, vx, a, nr, nc);
     }
+#elif defined(__loongarch_sx)
+    assert(n % QK_NVFP4 == 0);
+    assert(nc % 8 == 0);
+    assert(nr % 4 == 0);
+
+    const int     nb     = n / QK_NVFP4;
+    const __m128i values = __lsx_vld((const __m128i *) kvalues_mxfp4, 0);
+    const __m128i m_0f   = __lsx_vreplgr2vr_b(0x0f);
+    for (int y = 0; y < nr / 4; y++) {
+        for (int x = 0; x < nc / 8; x++) {
+            const block_nvfp4x8 * b_ptr = (const block_nvfp4x8 *) vx + x * nb;
+            __m128                sumf_lo[4], sumf_hi[4];
+            for (int m = 0; m < 4; m++) {
+                sumf_lo[m] = (__m128) __lsx_vldi(0);
+                sumf_hi[m] = (__m128) __lsx_vldi(0);
+            }
+            for (int l = 0; l < nb; l++) {
+                for (int sb = 0; sb < QK_NVFP4 / QK_NVFP4_SUB; sb++) {
+                    const __m128i b01   = __lsx_vld(b_ptr[l].qs + sb * 64, 0);
+                    const __m128i b01_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b01, m_0f));
+                    const __m128i b01_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b01, 4));
+                    const __m128i b23   = __lsx_vld(b_ptr[l].qs + sb * 64, 16);
+                    const __m128i b23_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b23, m_0f));
+                    const __m128i b23_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b23, 4));
+                    const __m128i b45   = __lsx_vld(b_ptr[l].qs + sb * 64, 32);
+                    const __m128i b45_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b45, m_0f));
+                    const __m128i b45_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b45, 4));
+                    const __m128i b67   = __lsx_vld(b_ptr[l].qs + sb * 64, 48);
+                    const __m128i b67_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b67, m_0f));
+                    const __m128i b67_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b67, 4));
+
+                    __m128 b_d_lo, b_d_hi;
+                    lsx_nvfp4_scales(b_ptr[l].d[sb], b_d_lo, b_d_hi);
+
+                    const block_q8_0x4 & a = ((const block_q8_0x4 *) vy)[y * nb * 2 + l * 2 + sb / 2];
+                    const __m128i a_lo01 = __lsx_vld(a.qs + (sb % 2) * 64, 0);
+                    const __m128i a_lo23 = __lsx_vld(a.qs + (sb % 2) * 64, 16);
+                    const __m128i a_hi01 = __lsx_vld(a.qs + (sb % 2) * 64, 32);
+                    const __m128i a_hi23 = __lsx_vld(a.qs + (sb % 2) * 64, 48);
+                    const __m128i av_lo[4] = {
+                        __lsx_vreplvei_d(a_lo01, 0), __lsx_vreplvei_d(a_lo01, 1),
+                        __lsx_vreplvei_d(a_lo23, 0), __lsx_vreplvei_d(a_lo23, 1),
+                    };
+                    const __m128i av_hi[4] = {
+                        __lsx_vreplvei_d(a_hi01, 0), __lsx_vreplvei_d(a_hi01, 1),
+                        __lsx_vreplvei_d(a_hi23, 0), __lsx_vreplvei_d(a_hi23, 1),
+                    };
+
+                    for (int m = 0; m < 4; m++) {
+                        const __m128i dot01 = lsx_q4_dot16(b01_l, b01_h, av_lo[m], av_hi[m]);
+                        const __m128i dot23 = lsx_q4_dot16(b23_l, b23_h, av_lo[m], av_hi[m]);
+                        const __m128i dot45 = lsx_q4_dot16(b45_l, b45_h, av_lo[m], av_hi[m]);
+                        const __m128i dot67 = lsx_q4_dot16(b67_l, b67_h, av_lo[m], av_hi[m]);
+                        const __m128  a_d   = __lsx_vfcvtl_s_h(__lsx_vldrepl_h(a.d + m, 0));
+                        sumf_lo[m] = __lsx_vfmadd_s(__lsx_vffint_s_w(lsx_q4_sum(dot01, dot23)), __lsx_vfmul_s(a_d, b_d_lo), sumf_lo[m]);
+                        sumf_hi[m] = __lsx_vfmadd_s(__lsx_vffint_s_w(lsx_q4_sum(dot45, dot67)), __lsx_vfmul_s(a_d, b_d_hi), sumf_hi[m]);
+                    }
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                __lsx_vst(sumf_lo[m], s + (y * 4 + m) * bs + x * 8 + 0, 0);
+                __lsx_vst(sumf_hi[m], s + (y * 4 + m) * bs + x * 8 + 4, 0);
+            }
+        }
+    }
 #else
     ggml_gemm_nvfp4_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 #endif
@@ -975,6 +1702,23 @@ static inline __m256i lasx_iq4_xs_scales(const uint8_t * low, __m256i high, int 
     lo               = __lasx_xvand_v(__lasx_xvsrl_w(lo, __lasx_xvreplgr2vr_w(4 * (ib % 2))), __lasx_xvreplgr2vr_w(15));
     const __m256i hi = __lasx_xvand_v(__lasx_xvsrl_w(high, __lasx_xvreplgr2vr_w(2 * ib)), __lasx_xvreplgr2vr_w(3));
     return __lasx_xvsub_w(__lasx_xvor_v(lo, __lasx_xvslli_w(hi, 4)), __lasx_xvreplgr2vr_w(32));
+}
+#elif defined(__loongarch_sx)
+static inline void lsx_iq4_xs_scales(const uint8_t * low, const __m128i high_lo, const __m128i high_hi, int ib,
+                                     __m128i & sc_lo, __m128i & sc_hi) {
+    const __m128i l16   = __lsx_vsllwil_hu_bu(__lsx_vldrepl_d(low, 0), 0);
+    const __m128i shr_l = __lsx_vreplgr2vr_w(4 * (ib % 2));
+    const __m128i shr_h = __lsx_vreplgr2vr_w(2 * ib);
+    const __m128i m15   = __lsx_vreplgr2vr_w(15);
+    const __m128i m3    = __lsx_vreplgr2vr_w(3);
+    const __m128i m32   = __lsx_vreplgr2vr_w(32);
+
+    const __m128i lo0 = __lsx_vand_v(__lsx_vsrl_w(__lsx_vsllwil_wu_hu(l16, 0), shr_l), m15);
+    const __m128i lo1 = __lsx_vand_v(__lsx_vsrl_w(__lsx_vexth_wu_hu(l16), shr_l), m15);
+    const __m128i hi0 = __lsx_vand_v(__lsx_vsrl_w(high_lo, shr_h), m3);
+    const __m128i hi1 = __lsx_vand_v(__lsx_vsrl_w(high_hi, shr_h), m3);
+    sc_lo             = __lsx_vsub_w(__lsx_vor_v(lo0, __lsx_vslli_w(hi0, 4)), m32);
+    sc_hi             = __lsx_vsub_w(__lsx_vor_v(lo1, __lsx_vslli_w(hi1, 4)), m32);
 }
 #endif
 
@@ -1025,6 +1769,61 @@ void ggml_gemv_iq4_xs_8x8_q8_K(int                        n,
             sumf             = __lasx_xvfmadd_s(dot, __lasx_xvfmul_s(a_d, b_d), sumf);
         }
         __lasx_xvst(sumf, s + x * 8, 0);
+    }
+#elif defined(__loongarch_sx)
+    assert(n % QK_K == 0);
+    assert(nc % 8 == 0);
+    assert(nr == 1);
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const int          nb     = n / QK_K;
+    const __m128i      values = __lsx_vld((const __m128i *) kvalues_iq4nl, 0);
+    const __m128i      m_0f   = __lsx_vreplgr2vr_b(0x0f);
+    const block_q8_K * a_ptr  = (const block_q8_K *) vy;
+    for (int x = 0; x < nc / 8; x++) {
+        const block_iq4_xsx8 * b_ptr   = (const block_iq4_xsx8 *) vx + x * nb;
+        __m128                 sumf_lo = (__m128) __lsx_vldi(0);
+        __m128                 sumf_hi = (__m128) __lsx_vldi(0);
+        for (int l = 0; l < nb; l++) {
+            __m128i       total_lo = __lsx_vldi(0);
+            __m128i       total_hi = __lsx_vldi(0);
+            const __m128i sh_raw   = __lsx_vld(b_ptr[l].scales_h, 0);
+            const __m128i high_lo  = __lsx_vsllwil_wu_hu(sh_raw, 0);
+            const __m128i high_hi  = __lsx_vexth_wu_hu(sh_raw);
+            for (int ib = 0; ib < QK_K / 32; ib++) {
+                __m128i sum01 = __lsx_vldi(0);
+                __m128i sum23 = __lsx_vldi(0);
+                __m128i sum45 = __lsx_vldi(0);
+                __m128i sum67 = __lsx_vldi(0);
+                for (int k = 0; k < 2; k++) {
+                    const __m128i a_lo  = __lsx_vldrepl_d(a_ptr[l].qs + ib * 32 + k * 8, 0);
+                    const __m128i a_hi  = __lsx_vldrepl_d(a_ptr[l].qs + ib * 32 + k * 8, 16);
+                    const __m128i b01   = __lsx_vld(b_ptr[l].qs + ib * 128 + k * 64, 0);
+                    const __m128i b23   = __lsx_vld(b_ptr[l].qs + ib * 128 + k * 64, 16);
+                    const __m128i b45   = __lsx_vld(b_ptr[l].qs + ib * 128 + k * 64, 32);
+                    const __m128i b67   = __lsx_vld(b_ptr[l].qs + ib * 128 + k * 64, 48);
+                    sum01               = __lsx_vadd_w(sum01, lsx_iq4_nl_dot(__lsx_vshuf_b(values, values, __lsx_vand_v(b01, m_0f)),
+                                                                               __lsx_vshuf_b(values, values, __lsx_vsrli_b(b01, 4)), a_lo, a_hi));
+                    sum23               = __lsx_vadd_w(sum23, lsx_iq4_nl_dot(__lsx_vshuf_b(values, values, __lsx_vand_v(b23, m_0f)),
+                                                                               __lsx_vshuf_b(values, values, __lsx_vsrli_b(b23, 4)), a_lo, a_hi));
+                    sum45               = __lsx_vadd_w(sum45, lsx_iq4_nl_dot(__lsx_vshuf_b(values, values, __lsx_vand_v(b45, m_0f)),
+                                                                               __lsx_vshuf_b(values, values, __lsx_vsrli_b(b45, 4)), a_lo, a_hi));
+                    sum67               = __lsx_vadd_w(sum67, lsx_iq4_nl_dot(__lsx_vshuf_b(values, values, __lsx_vand_v(b67, m_0f)),
+                                                                               __lsx_vshuf_b(values, values, __lsx_vsrli_b(b67, 4)), a_lo, a_hi));
+                }
+                __m128i sc_lo, sc_hi;
+                lsx_iq4_xs_scales(b_ptr[l].scales_l[ib / 2], high_lo, high_hi, ib, sc_lo, sc_hi);
+                total_lo = __lsx_vmadd_w(total_lo, lsx_iq4_nl_sum(sum01, sum23), sc_lo);
+                total_hi = __lsx_vmadd_w(total_hi, lsx_iq4_nl_sum(sum45, sum67), sc_hi);
+            }
+            const __m128  a_d    = (__m128) __lsx_vldrepl_w(&a_ptr[l].d, 0);
+            const __m128i b_d    = __lsx_vld(b_ptr[l].d, 0);
+            sumf_lo              = __lsx_vfmadd_s(__lsx_vffint_s_w(total_lo), __lsx_vfmul_s(a_d, __lsx_vfcvtl_s_h(b_d)), sumf_lo);
+            sumf_hi              = __lsx_vfmadd_s(__lsx_vffint_s_w(total_hi), __lsx_vfmul_s(a_d, __lsx_vfcvth_s_h(b_d)), sumf_hi);
+        }
+        __lsx_vst(sumf_lo, s + x * 8 + 0, 0);
+        __lsx_vst(sumf_hi, s + x * 8 + 4, 0);
     }
 #else
     ggml_gemv_iq4_xs_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
@@ -1132,6 +1931,96 @@ void ggml_gemm_iq4_xs_8x8_q8_K(int                        n,
             }
         }
     }
+#elif defined(__loongarch_sx)
+    assert(n % QK_K == 0);
+    assert(nr % 4 == 0);
+    assert(nc % 8 == 0);
+
+    const int     nb     = n / QK_K;
+    const __m128i values = __lsx_vld((const __m128i *) kvalues_iq4nl, 0);
+    const __m128i m_0f   = __lsx_vreplgr2vr_b(0x0f);
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_Kx4 * a_ptr = (const block_q8_Kx4 *) vy + y * nb;
+        for (int x = 0; x < nc / 8; x++) {
+            const block_iq4_xsx8 * b_ptr = (const block_iq4_xsx8 *) vx + x * nb;
+            __m128                 sumf_lo[4], sumf_hi[4];
+            for (int m = 0; m < 4; m++) {
+                sumf_lo[m] = (__m128) __lsx_vldi(0);
+                sumf_hi[m] = (__m128) __lsx_vldi(0);
+            }
+            for (int l = 0; l < nb; l++) {
+                __m128i total_lo[4], total_hi[4];
+                for (int m = 0; m < 4; m++) {
+                    total_lo[m] = __lsx_vldi(0);
+                    total_hi[m] = __lsx_vldi(0);
+                }
+                const __m128i sh_raw  = __lsx_vld(b_ptr[l].scales_h, 0);
+                const __m128i high_lo = __lsx_vsllwil_wu_hu(sh_raw, 0);
+                const __m128i high_hi = __lsx_vexth_wu_hu(sh_raw);
+                for (int ib = 0; ib < QK_K / 32; ib++) {
+                    __m128i s01[4], s23[4], s45[4], s67[4];
+                    for (int m = 0; m < 4; m++) {
+                        s01[m] = __lsx_vldi(0);
+                        s23[m] = __lsx_vldi(0);
+                        s45[m] = __lsx_vldi(0);
+                        s67[m] = __lsx_vldi(0);
+                    }
+                    for (int k = 0; k < 2; k++) {
+                        const __m128i a_lo01 = __lsx_vld(a_ptr[l].qs + ib * 128 + k * 32, 0);
+                        const __m128i a_lo23 = __lsx_vld(a_ptr[l].qs + ib * 128 + k * 32, 16);
+                        const __m128i a_hi01 = __lsx_vld(a_ptr[l].qs + ib * 128 + k * 32, 64);
+                        const __m128i a_hi23 = __lsx_vld(a_ptr[l].qs + ib * 128 + k * 32, 80);
+                        const __m128i av_lo[4] = {
+                            __lsx_vreplvei_d(a_lo01, 0), __lsx_vreplvei_d(a_lo01, 1),
+                            __lsx_vreplvei_d(a_lo23, 0), __lsx_vreplvei_d(a_lo23, 1),
+                        };
+                        const __m128i av_hi[4] = {
+                            __lsx_vreplvei_d(a_hi01, 0), __lsx_vreplvei_d(a_hi01, 1),
+                            __lsx_vreplvei_d(a_hi23, 0), __lsx_vreplvei_d(a_hi23, 1),
+                        };
+
+                        const __m128i b01   = __lsx_vld(b_ptr[l].qs + ib * 128 + k * 64, 0);
+                        const __m128i b01_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b01, m_0f));
+                        const __m128i b01_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b01, 4));
+                        const __m128i b23   = __lsx_vld(b_ptr[l].qs + ib * 128 + k * 64, 16);
+                        const __m128i b23_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b23, m_0f));
+                        const __m128i b23_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b23, 4));
+                        const __m128i b45   = __lsx_vld(b_ptr[l].qs + ib * 128 + k * 64, 32);
+                        const __m128i b45_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b45, m_0f));
+                        const __m128i b45_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b45, 4));
+                        const __m128i b67   = __lsx_vld(b_ptr[l].qs + ib * 128 + k * 64, 48);
+                        const __m128i b67_l = __lsx_vshuf_b(values, values, __lsx_vand_v(b67, m_0f));
+                        const __m128i b67_h = __lsx_vshuf_b(values, values, __lsx_vsrli_b(b67, 4));
+
+                        for (int m = 0; m < 4; m++) {
+                            s01[m] = __lsx_vadd_w(s01[m], lsx_iq4_nl_dot(b01_l, b01_h, av_lo[m], av_hi[m]));
+                            s23[m] = __lsx_vadd_w(s23[m], lsx_iq4_nl_dot(b23_l, b23_h, av_lo[m], av_hi[m]));
+                            s45[m] = __lsx_vadd_w(s45[m], lsx_iq4_nl_dot(b45_l, b45_h, av_lo[m], av_hi[m]));
+                            s67[m] = __lsx_vadd_w(s67[m], lsx_iq4_nl_dot(b67_l, b67_h, av_lo[m], av_hi[m]));
+                        }
+                    }
+                    __m128i sc_lo, sc_hi;
+                    lsx_iq4_xs_scales(b_ptr[l].scales_l[ib / 2], high_lo, high_hi, ib, sc_lo, sc_hi);
+                    for (int m = 0; m < 4; m++) {
+                        total_lo[m] = __lsx_vmadd_w(total_lo[m], lsx_iq4_nl_sum(s01[m], s23[m]), sc_lo);
+                        total_hi[m] = __lsx_vmadd_w(total_hi[m], lsx_iq4_nl_sum(s45[m], s67[m]), sc_hi);
+                    }
+                }
+                const __m128i b_d    = __lsx_vld(b_ptr[l].d, 0);
+                const __m128  b_d_lo = __lsx_vfcvtl_s_h(b_d);
+                const __m128  b_d_hi = __lsx_vfcvth_s_h(b_d);
+                for (int m = 0; m < 4; m++) {
+                    const __m128 a_d = (__m128) __lsx_vldrepl_w(a_ptr[l].d + m, 0);
+                    sumf_lo[m]       = __lsx_vfmadd_s(__lsx_vffint_s_w(total_lo[m]), __lsx_vfmul_s(a_d, b_d_lo), sumf_lo[m]);
+                    sumf_hi[m]       = __lsx_vfmadd_s(__lsx_vffint_s_w(total_hi[m]), __lsx_vfmul_s(a_d, b_d_hi), sumf_hi[m]);
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                __lsx_vst(sumf_lo[m], s + (y * 4 + m) * bs + x * 8 + 0, 0);
+                __lsx_vst(sumf_hi[m], s + (y * 4 + m) * bs + x * 8 + 4, 0);
+            }
+        }
+    }
 #else
     ggml_gemm_iq4_xs_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
 #endif
@@ -1233,6 +2122,80 @@ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
             const __m256i even   = __lasx_xvpickev_h(packed, packed);
             const __m256i odd    = __lasx_xvpickod_h(packed, packed);
             __lasx_xvst(__lasx_xvilvl_d(odd, even), y[i].bsums + sb * 16, 0);
+        }
+    }
+#elif defined(__loongarch_sx)
+    float  iscale[4];
+    __m128 iscale_vec[4];
+
+    for (int i = 0; i < nb; i++) {
+        for (int row_iter = 0; row_iter < 4; row_iter++) {
+            const float * src  = x + row_iter * k + i * QK_K;
+            __m128        max0 = (__m128) __lsx_vld(src + 0, 0);
+            __m128        max1 = (__m128) __lsx_vld(src + 4, 0);
+            __m128        min0 = max0;
+            __m128        min1 = max1;
+
+            for (int j = 8; j < QK_K; j += 8) {
+                const __m128 v0 = (__m128) __lsx_vld(src + j + 0, 0);
+                const __m128 v1 = (__m128) __lsx_vld(src + j + 4, 0);
+                max0            = __lsx_vfmax_s(max0, v0);
+                max1            = __lsx_vfmax_s(max1, v1);
+                min0            = __lsx_vfmin_s(min0, v0);
+                min1            = __lsx_vfmin_s(min1, v1);
+            }
+
+            __m128 max4 = __lsx_vfmax_s(max0, max1);
+            max4        = __lsx_vfmax_s(max4, (__m128) __lsx_vshuf4i_w((__m128i) max4, 0x4e));
+            max4        = __lsx_vfmax_s(max4, (__m128) __lsx_vshuf4i_w((__m128i) max4, 0xb1));
+            float max_scalar = ((v4f32) max4)[0];
+
+            __m128 min4 = __lsx_vfmin_s(min0, min1);
+            min4        = __lsx_vfmin_s(min4, (__m128) __lsx_vshuf4i_w((__m128i) min4, 0x4e));
+            min4        = __lsx_vfmin_s(min4, (__m128) __lsx_vshuf4i_w((__m128i) min4, 0xb1));
+            const float min_scalar = ((v4f32) min4)[0];
+
+            max_scalar           = max_scalar >= -min_scalar ? max_scalar : min_scalar;
+            iscale[row_iter]     = max_scalar ? -127.f / max_scalar : 0.0f;
+            y[i].d[row_iter]     = max_scalar ? 1.0f / iscale[row_iter] : 0.0f;
+            iscale_vec[row_iter] = (__m128) __lsx_vldrepl_w(iscale + row_iter, 0);
+        }
+
+        for (int sb = 0; sb < 4; sb++) {
+            __m128i gsums[4];
+            for (int g = 0; g < 4; g++) {
+                __m128i hsum01 = __lsx_vldi(0);
+                __m128i hsum23 = __lsx_vldi(0);
+                for (int t = 0; t < 2; t++) {
+                    const int     j   = sb * 8 + g * 2 + t;
+                    const float * src = x + i * QK_K + j * 8;
+                    __m128i       h[4];
+                    for (int r = 0; r < 4; r++) {
+                        const __m128i i0 = __lsx_vftintrne_w_s(__lsx_vfmul_s((__m128) __lsx_vld(src + r * k + 0, 0), iscale_vec[r]));
+                        const __m128i i1 = __lsx_vftintrne_w_s(__lsx_vfmul_s((__m128) __lsx_vld(src + r * k + 4, 0), iscale_vec[r]));
+                        h[r]             = __lsx_vssrani_h_w(i1, i0, 0);
+                    }
+                    const __m128i p01 = __lsx_vssrani_b_h(h[1], h[0], 0);
+                    const __m128i p23 = __lsx_vssrani_b_h(h[3], h[2], 0);
+                    __lsx_vst(p01, y[i].qs + 32 * j + 0, 0);
+                    __lsx_vst(p23, y[i].qs + 32 * j + 16, 0);
+                    hsum01 = __lsx_vadd_h(hsum01, __lsx_vhaddw_h_b(p01, p01));
+                    hsum23 = __lsx_vadd_h(hsum23, __lsx_vhaddw_h_b(p23, p23));
+                }
+                const __m128i w01 = __lsx_vhaddw_w_h(hsum01, hsum01);
+                const __m128i w23 = __lsx_vhaddw_w_h(hsum23, hsum23);
+                gsums[g]          = __lsx_vadd_w(__lsx_vpickev_w(w23, w01), __lsx_vpickod_w(w23, w01));
+            }
+            const __m128i t0   = __lsx_vilvl_w(gsums[1], gsums[0]);
+            const __m128i t1   = __lsx_vilvl_w(gsums[3], gsums[2]);
+            const __m128i t2   = __lsx_vilvh_w(gsums[1], gsums[0]);
+            const __m128i t3   = __lsx_vilvh_w(gsums[3], gsums[2]);
+            const __m128i r032 = __lsx_vilvl_d(t1, t0);
+            const __m128i r132 = __lsx_vilvh_d(t1, t0);
+            const __m128i r232 = __lsx_vilvl_d(t3, t2);
+            const __m128i r332 = __lsx_vilvh_d(t3, t2);
+            __lsx_vst(__lsx_vssrani_h_w(r132, r032, 0), y[i].bsums + sb * 16 + 0, 0);
+            __lsx_vst(__lsx_vssrani_h_w(r332, r232, 0), y[i].bsums + sb * 16 + 8, 0);
         }
     }
 #else
@@ -1359,6 +2322,116 @@ void ggml_gemv_q4_K_8x8_q8_K(int                        n,
             }
         }
         __lasx_xvst(__lasx_xvfsub_s(vsumf, vminf), s + x * ncols_interleaved, 0);
+    }
+#elif defined(__loongarch_sx)
+    const int qk                = QK_K;
+    const int nb                = n / qk;
+    const int ncols_interleaved = 8;
+    const int blocklen          = 8;
+
+    assert(n % qk == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+    uint32_t           utmp[32];
+    const __m128i      m_0f  = __lsx_vreplgr2vr_b(0x0f);
+    const block_q8_K * a_ptr = (const block_q8_K *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_q4_Kx8 * b_ptr    = (const block_q4_Kx8 *) vx + x * nb;
+        __m128               vsumf_lo = (__m128) __lsx_vldi(0);
+        __m128               vsumf_hi = (__m128) __lsx_vldi(0);
+        __m128               vminf_lo = (__m128) __lsx_vldi(0);
+        __m128               vminf_hi = (__m128) __lsx_vldi(0);
+        for (int l = 0; l < nb; l++) {
+            lsx_decode_q4_K_scales(b_ptr[l].scales, utmp);
+            const __m128  a_scale     = (__m128) __lsx_vldrepl_w(&a_ptr[l].d, 0);
+            const __m128i b_d_raw     = __lsx_vld(b_ptr[l].d, 0);
+            const __m128  ab_scale_lo = __lsx_vfmul_s(a_scale, __lsx_vfcvtl_s_h(b_d_raw));
+            const __m128  ab_scale_hi = __lsx_vfmul_s(a_scale, __lsx_vfcvth_s_h(b_d_raw));
+
+            __m128i sumi_lo = __lsx_vldi(0);
+            __m128i sumi_hi = __lsx_vldi(0);
+            for (int k = 0; k < 4; k++) {
+                __m128i sum_lo_01 = __lsx_vldi(0);
+                __m128i sum_lo_23 = __lsx_vldi(0);
+                __m128i sum_lo_45 = __lsx_vldi(0);
+                __m128i sum_lo_67 = __lsx_vldi(0);
+                __m128i sum_hi_01 = __lsx_vldi(0);
+                __m128i sum_hi_23 = __lsx_vldi(0);
+                __m128i sum_hi_45 = __lsx_vldi(0);
+                __m128i sum_hi_67 = __lsx_vldi(0);
+                for (int j = 0; j < 4; j++) {
+                    const uint8_t * b    = b_ptr[l].qs + k * 256 + j * 64;
+                    const int8_t *  a    = a_ptr[l].qs + k * 64 + j * blocklen;
+                    const __m128i   a_lo = __lsx_vldrepl_d(a, 0);
+                    const __m128i   a_hi = __lsx_vldrepl_d(a, 32);
+
+                    const __m128i b01 = __lsx_vld(b, 0);
+                    const __m128i b23 = __lsx_vld(b, 16);
+                    const __m128i b45 = __lsx_vld(b, 32);
+                    const __m128i b67 = __lsx_vld(b, 48);
+
+                    const __m128i b01_lo = __lsx_vand_v(b01, m_0f);
+                    const __m128i b23_lo = __lsx_vand_v(b23, m_0f);
+                    const __m128i b45_lo = __lsx_vand_v(b45, m_0f);
+                    const __m128i b67_lo = __lsx_vand_v(b67, m_0f);
+                    const __m128i b01_hi = __lsx_vsrli_b(b01, 4);
+                    const __m128i b23_hi = __lsx_vsrli_b(b23, 4);
+                    const __m128i b45_hi = __lsx_vsrli_b(b45, 4);
+                    const __m128i b67_hi = __lsx_vsrli_b(b67, 4);
+
+                    sum_lo_01 = __lsx_vmaddwev_h_b(sum_lo_01, b01_lo, a_lo);
+                    sum_lo_01 = __lsx_vmaddwod_h_b(sum_lo_01, b01_lo, a_lo);
+                    sum_lo_23 = __lsx_vmaddwev_h_b(sum_lo_23, b23_lo, a_lo);
+                    sum_lo_23 = __lsx_vmaddwod_h_b(sum_lo_23, b23_lo, a_lo);
+                    sum_lo_45 = __lsx_vmaddwev_h_b(sum_lo_45, b45_lo, a_lo);
+                    sum_lo_45 = __lsx_vmaddwod_h_b(sum_lo_45, b45_lo, a_lo);
+                    sum_lo_67 = __lsx_vmaddwev_h_b(sum_lo_67, b67_lo, a_lo);
+                    sum_lo_67 = __lsx_vmaddwod_h_b(sum_lo_67, b67_lo, a_lo);
+
+                    sum_hi_01 = __lsx_vmaddwev_h_b(sum_hi_01, b01_hi, a_hi);
+                    sum_hi_01 = __lsx_vmaddwod_h_b(sum_hi_01, b01_hi, a_hi);
+                    sum_hi_23 = __lsx_vmaddwev_h_b(sum_hi_23, b23_hi, a_hi);
+                    sum_hi_23 = __lsx_vmaddwod_h_b(sum_hi_23, b23_hi, a_hi);
+                    sum_hi_45 = __lsx_vmaddwev_h_b(sum_hi_45, b45_hi, a_hi);
+                    sum_hi_45 = __lsx_vmaddwod_h_b(sum_hi_45, b45_hi, a_hi);
+                    sum_hi_67 = __lsx_vmaddwev_h_b(sum_hi_67, b67_hi, a_hi);
+                    sum_hi_67 = __lsx_vmaddwod_h_b(sum_hi_67, b67_hi, a_hi);
+                }
+                const __m128i s_lo_03 = lsx_q4_sum(sum_lo_01, sum_lo_23);
+                const __m128i s_lo_47 = lsx_q4_sum(sum_lo_45, sum_lo_67);
+                const __m128i s_hi_03 = lsx_q4_sum(sum_hi_01, sum_hi_23);
+                const __m128i s_hi_47 = lsx_q4_sum(sum_hi_45, sum_hi_67);
+
+                __m128i sc_ev_03, sc_ev_47, sc_od_03, sc_od_47;
+                lsx_u8x8_to_i32x4x2((const uint8_t *) utmp + k * 32 + 0, sc_ev_03, sc_ev_47);
+                lsx_u8x8_to_i32x4x2((const uint8_t *) utmp + k * 32 + 16, sc_od_03, sc_od_47);
+
+                sumi_lo = __lsx_vmadd_w(sumi_lo, s_lo_03, sc_ev_03);
+                sumi_lo = __lsx_vmadd_w(sumi_lo, s_hi_03, sc_od_03);
+                sumi_hi = __lsx_vmadd_w(sumi_hi, s_lo_47, sc_ev_47);
+                sumi_hi = __lsx_vmadd_w(sumi_hi, s_hi_47, sc_od_47);
+            }
+            vsumf_lo = __lsx_vfmadd_s(__lsx_vffint_s_w(sumi_lo), ab_scale_lo, vsumf_lo);
+            vsumf_hi = __lsx_vfmadd_s(__lsx_vffint_s_w(sumi_hi), ab_scale_hi, vsumf_hi);
+
+            __m128i bias_lo = __lsx_vldi(0);
+            __m128i bias_hi = __lsx_vldi(0);
+            for (int sb = 0; sb < 8; sb++) {
+                __m128i m_lo, m_hi;
+                lsx_u8x8_to_i32x4x2((const uint8_t *) utmp + sb * 16 + 8, m_lo, m_hi);
+                const __m128i bsum = __lsx_vreplgr2vr_w((int32_t) a_ptr[l].bsums[2 * sb] + a_ptr[l].bsums[2 * sb + 1]);
+                bias_lo            = __lsx_vmadd_w(bias_lo, m_lo, bsum);
+                bias_hi            = __lsx_vmadd_w(bias_hi, m_hi, bsum);
+            }
+            const __m128i b_dmin_raw = __lsx_vld(b_ptr[l].dmin, 0);
+            vminf_lo = __lsx_vfmadd_s(__lsx_vffint_s_w(bias_lo), __lsx_vfmul_s(a_scale, __lsx_vfcvtl_s_h(b_dmin_raw)), vminf_lo);
+            vminf_hi = __lsx_vfmadd_s(__lsx_vffint_s_w(bias_hi), __lsx_vfmul_s(a_scale, __lsx_vfcvth_s_h(b_dmin_raw)), vminf_hi);
+        }
+        __lsx_vst(__lsx_vfsub_s(vsumf_lo, vminf_lo), s + x * ncols_interleaved + 0, 0);
+        __lsx_vst(__lsx_vfsub_s(vsumf_hi, vminf_hi), s + x * ncols_interleaved + 4, 0);
     }
 #else
     ggml_gemv_q4_K_8x8_q8_K_generic(n, s, bs, vx, vy, nr, nc);
@@ -1725,6 +2798,196 @@ void ggml_gemm_q4_K_8x8_q8_K(int                        n,
             }
             for (int m = 0; m < 4; m++) {
                 __lasx_xvst((__m256i) sumvf[m], &s[(y * 4 + m) * bs + x * ncols_interleaved], 0);
+            }
+        }
+    }
+#elif defined(__loongarch_sx)
+    const int     qk                = QK_K;
+    const int     nb                = n / qk;
+    const int     ncols_interleaved = 8;
+    const __m128i m_0f              = __lsx_vreplgr2vr_b(0x0f);
+
+    assert(n % qk == 0);
+    assert(nr % 4 == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    uint32_t utmp[32];
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_Kx4 * a_ptr = (const block_q8_Kx4 *) vy + y * nb;
+        for (int x = 0; x < nc / ncols_interleaved; x++) {
+            const block_q4_Kx8 * b_ptr = (const block_q4_Kx8 *) vx + x * nb;
+            __m128               sumvf_lo[4];
+            __m128               sumvf_hi[4];
+            for (int m = 0; m < 4; m++) {
+                sumvf_lo[m] = (__m128) __lsx_vldi(0);
+                sumvf_hi[m] = (__m128) __lsx_vldi(0);
+            }
+            for (int l = 0; l < nb; l++) {
+                lsx_decode_q4_K_scales(b_ptr[l].scales, utmp);
+                const __m128i b_d_raw = __lsx_vld(b_ptr[l].d, 0);
+                const __m128  b_d_lo  = __lsx_vfcvtl_s_h(b_d_raw);
+                const __m128  b_d_hi  = __lsx_vfcvth_s_h(b_d_raw);
+
+                __m128i sumv_lo[4];
+                __m128i sumv_hi[4];
+                for (int m = 0; m < 4; m++) {
+                    sumv_lo[m] = __lsx_vldi(0);
+                    sumv_hi[m] = __lsx_vldi(0);
+                }
+
+                for (int sb = 0; sb < 4; sb++) {
+                    __m128i sc_ev_03, sc_ev_47, sc_od_03, sc_od_47;
+                    lsx_u8x8_to_i32x4x2((const uint8_t *) utmp + sb * 32 + 0, sc_ev_03, sc_ev_47);
+                    lsx_u8x8_to_i32x4x2((const uint8_t *) utmp + sb * 32 + 16, sc_od_03, sc_od_47);
+
+                    // Half 0: columns 0..3
+                    {
+                        __m128i slo01[4], slo23[4], shi01[4], shi23[4];
+                        for (int m = 0; m < 4; m++) {
+                            slo01[m] = __lsx_vldi(0);
+                            slo23[m] = __lsx_vldi(0);
+                            shi01[m] = __lsx_vldi(0);
+                            shi23[m] = __lsx_vldi(0);
+                        }
+                        for (int ik = 0; ik < 4; ik++) {
+                            const int8_t *  a_k    = a_ptr[l].qs + sb * 256 + ik * 32;
+                            const __m128i   a_lo01 = __lsx_vld(a_k, 0);
+                            const __m128i   a_lo23 = __lsx_vld(a_k, 16);
+                            const __m128i   a_hi01 = __lsx_vld(a_k, 128);
+                            const __m128i   a_hi23 = __lsx_vld(a_k, 144);
+                            const __m128i   av_lo[4] = {
+                                __lsx_vreplvei_d(a_lo01, 0), __lsx_vreplvei_d(a_lo01, 1),
+                                __lsx_vreplvei_d(a_lo23, 0), __lsx_vreplvei_d(a_lo23, 1),
+                            };
+                            const __m128i   av_hi[4] = {
+                                __lsx_vreplvei_d(a_hi01, 0), __lsx_vreplvei_d(a_hi01, 1),
+                                __lsx_vreplvei_d(a_hi23, 0), __lsx_vreplvei_d(a_hi23, 1),
+                            };
+
+                            const uint8_t * b_k    = b_ptr[l].qs + sb * 256 + ik * 64;
+                            const __m128i   vx01   = __lsx_vld(b_k, 0);
+                            const __m128i   vx23   = __lsx_vld(b_k, 16);
+                            const __m128i   vx01_l = __lsx_vand_v(vx01, m_0f);
+                            const __m128i   vx01_h = __lsx_vsrli_b(vx01, 4);
+                            const __m128i   vx23_l = __lsx_vand_v(vx23, m_0f);
+                            const __m128i   vx23_h = __lsx_vsrli_b(vx23, 4);
+
+                            for (int m = 0; m < 4; m++) {
+                                slo01[m] = __lsx_vmaddwev_h_b(slo01[m], vx01_l, av_lo[m]);
+                                slo01[m] = __lsx_vmaddwod_h_b(slo01[m], vx01_l, av_lo[m]);
+                                slo23[m] = __lsx_vmaddwev_h_b(slo23[m], vx23_l, av_lo[m]);
+                                slo23[m] = __lsx_vmaddwod_h_b(slo23[m], vx23_l, av_lo[m]);
+                                shi01[m] = __lsx_vmaddwev_h_b(shi01[m], vx01_h, av_hi[m]);
+                                shi01[m] = __lsx_vmaddwod_h_b(shi01[m], vx01_h, av_hi[m]);
+                                shi23[m] = __lsx_vmaddwev_h_b(shi23[m], vx23_h, av_hi[m]);
+                                shi23[m] = __lsx_vmaddwod_h_b(shi23[m], vx23_h, av_hi[m]);
+                            }
+                        }
+                        for (int m = 0; m < 4; m++) {
+                            sumv_lo[m] = __lsx_vmadd_w(sumv_lo[m], lsx_q4_sum(slo01[m], slo23[m]), sc_ev_03);
+                            sumv_lo[m] = __lsx_vmadd_w(sumv_lo[m], lsx_q4_sum(shi01[m], shi23[m]), sc_od_03);
+                        }
+                    }
+
+                    // Half 1: columns 4..7
+                    {
+                        __m128i slo45[4], slo67[4], shi45[4], shi67[4];
+                        for (int m = 0; m < 4; m++) {
+                            slo45[m] = __lsx_vldi(0);
+                            slo67[m] = __lsx_vldi(0);
+                            shi45[m] = __lsx_vldi(0);
+                            shi67[m] = __lsx_vldi(0);
+                        }
+                        for (int ik = 0; ik < 4; ik++) {
+                            const int8_t *  a_k    = a_ptr[l].qs + sb * 256 + ik * 32;
+                            const __m128i   a_lo01 = __lsx_vld(a_k, 0);
+                            const __m128i   a_lo23 = __lsx_vld(a_k, 16);
+                            const __m128i   a_hi01 = __lsx_vld(a_k, 128);
+                            const __m128i   a_hi23 = __lsx_vld(a_k, 144);
+                            const __m128i   av_lo[4] = {
+                                __lsx_vreplvei_d(a_lo01, 0), __lsx_vreplvei_d(a_lo01, 1),
+                                __lsx_vreplvei_d(a_lo23, 0), __lsx_vreplvei_d(a_lo23, 1),
+                            };
+                            const __m128i   av_hi[4] = {
+                                __lsx_vreplvei_d(a_hi01, 0), __lsx_vreplvei_d(a_hi01, 1),
+                                __lsx_vreplvei_d(a_hi23, 0), __lsx_vreplvei_d(a_hi23, 1),
+                            };
+
+                            const uint8_t * b_k    = b_ptr[l].qs + sb * 256 + ik * 64;
+                            const __m128i   vx45   = __lsx_vld(b_k, 32);
+                            const __m128i   vx67   = __lsx_vld(b_k, 48);
+                            const __m128i   vx45_l = __lsx_vand_v(vx45, m_0f);
+                            const __m128i   vx45_h = __lsx_vsrli_b(vx45, 4);
+                            const __m128i   vx67_l = __lsx_vand_v(vx67, m_0f);
+                            const __m128i   vx67_h = __lsx_vsrli_b(vx67, 4);
+
+                            for (int m = 0; m < 4; m++) {
+                                slo45[m] = __lsx_vmaddwev_h_b(slo45[m], vx45_l, av_lo[m]);
+                                slo45[m] = __lsx_vmaddwod_h_b(slo45[m], vx45_l, av_lo[m]);
+                                slo67[m] = __lsx_vmaddwev_h_b(slo67[m], vx67_l, av_lo[m]);
+                                slo67[m] = __lsx_vmaddwod_h_b(slo67[m], vx67_l, av_lo[m]);
+                                shi45[m] = __lsx_vmaddwev_h_b(shi45[m], vx45_h, av_hi[m]);
+                                shi45[m] = __lsx_vmaddwod_h_b(shi45[m], vx45_h, av_hi[m]);
+                                shi67[m] = __lsx_vmaddwev_h_b(shi67[m], vx67_h, av_hi[m]);
+                                shi67[m] = __lsx_vmaddwod_h_b(shi67[m], vx67_h, av_hi[m]);
+                            }
+                        }
+                        for (int m = 0; m < 4; m++) {
+                            sumv_hi[m] = __lsx_vmadd_w(sumv_hi[m], lsx_q4_sum(slo45[m], slo67[m]), sc_ev_47);
+                            sumv_hi[m] = __lsx_vmadd_w(sumv_hi[m], lsx_q4_sum(shi45[m], shi67[m]), sc_od_47);
+                        }
+                    }
+                }
+
+                for (int m = 0; m < 4; m++) {
+                    const __m128 a_d = (__m128) __lsx_vldrepl_w(a_ptr[l].d + m, 0);
+                    sumvf_lo[m]      = __lsx_vfmadd_s(__lsx_vffint_s_w(sumv_lo[m]), __lsx_vfmul_s(a_d, b_d_lo), sumvf_lo[m]);
+                    sumvf_hi[m]      = __lsx_vfmadd_s(__lsx_vffint_s_w(sumv_hi[m]), __lsx_vfmul_s(a_d, b_d_hi), sumvf_hi[m]);
+                }
+
+                __m128i bias_lo[4], bias_hi[4];
+                for (int m = 0; m < 4; m++) {
+                    bias_lo[m] = __lsx_vldi(0);
+                    bias_hi[m] = __lsx_vldi(0);
+                }
+                for (int sb_pair = 0; sb_pair < 4; sb_pair++) {
+                    const __m128i vbs01 = __lsx_vhaddw_w_h(__lsx_vld(a_ptr[l].bsums + sb_pair * 16 + 0, 0),
+                                                           __lsx_vld(a_ptr[l].bsums + sb_pair * 16 + 0, 0));
+                    const __m128i vbs23 = __lsx_vhaddw_w_h(__lsx_vld(a_ptr[l].bsums + sb_pair * 16 + 8, 0),
+                                                           __lsx_vld(a_ptr[l].bsums + sb_pair * 16 + 8, 0));
+
+                    __m128i mins_ev_03, mins_ev_47, mins_od_03, mins_od_47;
+                    lsx_u8x8_to_i32x4x2((const uint8_t *) utmp + (2 * sb_pair + 0) * 16 + 8, mins_ev_03, mins_ev_47);
+                    lsx_u8x8_to_i32x4x2((const uint8_t *) utmp + (2 * sb_pair + 1) * 16 + 8, mins_od_03, mins_od_47);
+
+                    const __m128i b_ev[4] = {
+                        __lsx_vreplvei_w(vbs01, 0), __lsx_vreplvei_w(vbs01, 2),
+                        __lsx_vreplvei_w(vbs23, 0), __lsx_vreplvei_w(vbs23, 2),
+                    };
+                    const __m128i b_od[4] = {
+                        __lsx_vreplvei_w(vbs01, 1), __lsx_vreplvei_w(vbs01, 3),
+                        __lsx_vreplvei_w(vbs23, 1), __lsx_vreplvei_w(vbs23, 3),
+                    };
+                    for (int m = 0; m < 4; m++) {
+                        bias_lo[m] = __lsx_vmadd_w(bias_lo[m], mins_ev_03, b_ev[m]);
+                        bias_lo[m] = __lsx_vmadd_w(bias_lo[m], mins_od_03, b_od[m]);
+                        bias_hi[m] = __lsx_vmadd_w(bias_hi[m], mins_ev_47, b_ev[m]);
+                        bias_hi[m] = __lsx_vmadd_w(bias_hi[m], mins_od_47, b_od[m]);
+                    }
+                }
+                const __m128i b_dmin_raw = __lsx_vld(b_ptr[l].dmin, 0);
+                const __m128  b_dmin_lo  = __lsx_vfcvtl_s_h(b_dmin_raw);
+                const __m128  b_dmin_hi  = __lsx_vfcvth_s_h(b_dmin_raw);
+                for (int m = 0; m < 4; m++) {
+                    const __m128 a_d = (__m128) __lsx_vldrepl_w(a_ptr[l].d + m, 0);
+                    sumvf_lo[m]      = __lsx_vfnmsub_s(__lsx_vfmul_s(b_dmin_lo, __lsx_vffint_s_w(bias_lo[m])), a_d, sumvf_lo[m]);
+                    sumvf_hi[m]      = __lsx_vfnmsub_s(__lsx_vfmul_s(b_dmin_hi, __lsx_vffint_s_w(bias_hi[m])), a_d, sumvf_hi[m]);
+                }
+            }
+            for (int m = 0; m < 4; m++) {
+                __lsx_vst(sumvf_lo[m], &s[(y * 4 + m) * bs + x * ncols_interleaved + 0], 0);
+                __lsx_vst(sumvf_hi[m], &s[(y * 4 + m) * bs + x * ncols_interleaved + 4], 0);
             }
         }
     }
