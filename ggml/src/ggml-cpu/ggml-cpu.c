@@ -1338,12 +1338,58 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+// temporary instrumentation: count CPU matmuls and dump them at exit, to find
+// out why prefill still runs q8_0 dots when the weights live on the LG200
+static int ggml_cpu_mm_calls = 0;
+static int ggml_cpu_mm_kinds = 0;
+static int ggml_cpu_mm_calls_by_kind[64];
+static int64_t ggml_cpu_mm_kind_ne0[64];
+static int64_t ggml_cpu_mm_kind_ne1[64];
+
+static void lg200_cpu_mm_report(void) {
+    fprintf(stderr, "cpu mm: total %d\n", ggml_cpu_mm_calls);
+    for (int i = 0; i < ggml_cpu_mm_kinds && i < 64; i++) {
+        if (ggml_cpu_mm_calls_by_kind[i] > 0) {
+            fprintf(stderr, "cpu mm:   ne0=%lld ne1=%lld x%d\n",
+                    (long long) ggml_cpu_mm_kind_ne0[i],
+                    (long long) ggml_cpu_mm_kind_ne1[i],
+                    ggml_cpu_mm_calls_by_kind[i]);
+        }
+    }
+}
+
+static void ggml_cpu_mm_count(const struct ggml_tensor * dst) {
+    if (getenv("LG200_CPU_MM") == NULL) {
+        return;
+    }
+    if (ggml_cpu_mm_calls++ == 0) {
+        atexit(lg200_cpu_mm_report);
+    }
+    const int64_t ne0 = dst->src[0]->ne[0];
+    const int64_t ne1 = dst->src[0]->ne[1];
+    for (int i = 0; i < ggml_cpu_mm_kinds; i++) {
+        if (ggml_cpu_mm_kind_ne0[i] == ne0 && ggml_cpu_mm_kind_ne1[i] == ne1) {
+            ggml_cpu_mm_calls_by_kind[i]++;
+            return;
+        }
+    }
+    if (ggml_cpu_mm_kinds < 64) {
+        const int k = ggml_cpu_mm_kinds++;
+        ggml_cpu_mm_kind_ne0[k] = ne0;
+        ggml_cpu_mm_kind_ne1[k] = ne1;
+        ggml_cpu_mm_calls_by_kind[k] = 1;
+    }
+}
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
 
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
+
+    if (params->ith == 0) {
+        ggml_cpu_mm_count(dst);
+    }
 
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {

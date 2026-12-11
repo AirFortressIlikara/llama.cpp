@@ -70,6 +70,10 @@
 #include "ggml-blas.h"
 #endif
 
+#ifdef GGML_USE_LG200
+#include "ggml-lg200.h"
+#endif
+
 #ifdef GGML_USE_RPC
 #include "ggml-rpc.h"
 #endif
@@ -168,6 +172,9 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_RPC
         register_backend(ggml_backend_rpc_reg());
+#endif
+#ifdef GGML_USE_LG200
+        register_backend(ggml_backend_lg200_reg());
 #endif
 #ifdef GGML_USE_OPENVINO
         register_backend(ggml_backend_openvino_reg());
