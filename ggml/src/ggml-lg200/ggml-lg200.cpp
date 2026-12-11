@@ -218,33 +218,88 @@ struct WeightCache {
             entry.w_q4.resize(static_cast<size_t>(n) * static_cast<size_t>(k / 2));
             entry.scale.resize(static_cast<size_t>(n) * static_cast<size_t>(groups));
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n >= 64)
+#pragma omp parallel if (n >= 64)
 #endif
-            for (int64_t r = 0; r < n; ++r) {
+            {
                 std::vector<float> tmp(static_cast<size_t>(k));
-                tr->to_float(raw + static_cast<size_t>(r) * row_bytes, tmp.data(), k);
-                uint8_t * dst_q = entry.w_q4.data() + static_cast<size_t>(r) * static_cast<size_t>(k / 2);
-                float * dst_s = entry.scale.data() + static_cast<size_t>(r) * static_cast<size_t>(groups);
-                for (int64_t g = 0; g < groups; ++g) {
-                    const float * xg = tmp.data() + g * 128;
-                    float max_pos = 0.0f;
-                    float min_neg = 0.0f;
-                    for (int64_t j = 0; j < 128; ++j) {
-                        const float v = xg[j];
-                        if (v > max_pos) max_pos = v;
-                        if (v < min_neg) min_neg = v;
-                    }
-                    const float sc_req = std::max(max_pos / 7.0f, -min_neg / 8.0f);
-                    const float sc = (sc_req > 1e-8f) ? sc_req : 1e-8f;
-                    const float inv = 1.0f / sc;
-                    dst_s[g] = sc;
-                    uint8_t * qout = dst_q + g * 64;
-                    for (int64_t j = 0; j < 128; j += 2) {
-                        int q0 = static_cast<int>(std::lrintf(xg[j] * inv));
-                        int q1 = static_cast<int>(std::lrintf(xg[j + 1] * inv));
-                        q0 = std::max(-8, std::min(7, q0));
-                        q1 = std::max(-8, std::min(7, q1));
-                        qout[j / 2] = static_cast<uint8_t>((q0 & 0x0f) | ((q1 & 0x0f) << 4));
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (int64_t r = 0; r < n; ++r) {
+                    tr->to_float(raw + static_cast<size_t>(r) * row_bytes, tmp.data(), k);
+                    uint8_t * dst_q = entry.w_q4.data() + static_cast<size_t>(r) * static_cast<size_t>(k / 2);
+                    float * dst_s = entry.scale.data() + static_cast<size_t>(r) * static_cast<size_t>(groups);
+                    for (int64_t g = 0; g < groups; ++g) {
+                        const float * xg = tmp.data() + g * 128;
+                        float max_pos = 0.0f;
+                        float min_neg = 0.0f;
+#if defined(__loongarch_sx)
+                        using v4f = float __attribute__((vector_size(16)));
+                        using v4i = int32_t __attribute__((vector_size(16)));
+                        v4f vmax = {0.f, 0.f, 0.f, 0.f};
+                        v4f vmin = {0.f, 0.f, 0.f, 0.f};
+                        for (int64_t j = 0; j < 128; j += 8) {
+                            v4f v0, v1;
+                            std::memcpy(&v0, xg + j, 16);
+                            std::memcpy(&v1, xg + j + 4, 16);
+                            vmax = reinterpret_cast<v4f>(__lsx_vfmax_s(
+                                reinterpret_cast<__m128>(vmax),
+                                __lsx_vfmax_s(reinterpret_cast<__m128>(v0), reinterpret_cast<__m128>(v1))));
+                            vmin = reinterpret_cast<v4f>(__lsx_vfmin_s(
+                                reinterpret_cast<__m128>(vmin),
+                                __lsx_vfmin_s(reinterpret_cast<__m128>(v0), reinterpret_cast<__m128>(v1))));
+                        }
+                        max_pos = std::max(std::max(vmax[0], vmax[1]), std::max(vmax[2], vmax[3]));
+                        min_neg = std::min(std::min(vmin[0], vmin[1]), std::min(vmin[2], vmin[3]));
+#else
+                        for (int64_t j = 0; j < 128; ++j) {
+                            const float v = xg[j];
+                            if (v > max_pos) max_pos = v;
+                            if (v < min_neg) min_neg = v;
+                        }
+#endif
+                        const float sc_req = std::max(max_pos / 7.0f, -min_neg / 8.0f);
+                        const float sc = (sc_req > 1e-8f) ? sc_req : 1e-8f;
+                        const float inv = 1.0f / sc;
+                        dst_s[g] = sc;
+                        uint8_t * qout = dst_q + g * 64;
+#if defined(__loongarch_sx)
+                        const v4f inv_v = {inv, inv, inv, inv};
+                        constexpr v4i kMin8 = {-8, -8, -8, -8};
+                        constexpr v4i kMax7 = {7, 7, 7, 7};
+                        const __m128i kMask0f = __lsx_vreplgr2vr_w(0x0f);
+                        for (int64_t j = 0; j < 128; j += 8) {
+                            v4f v0, v1;
+                            std::memcpy(&v0, xg + j, 16);
+                            std::memcpy(&v1, xg + j + 4, 16);
+                            __m128i i0 = __lsx_vmax_w(
+                                reinterpret_cast<__m128i>(kMin8),
+                                __lsx_vmin_w(reinterpret_cast<__m128i>(kMax7),
+                                             __lsx_vftint_w_s(reinterpret_cast<__m128>(v0 * inv_v))));
+                            __m128i i1 = __lsx_vmax_w(
+                                reinterpret_cast<__m128i>(kMin8),
+                                __lsx_vmin_w(reinterpret_cast<__m128i>(kMax7),
+                                             __lsx_vftint_w_s(reinterpret_cast<__m128>(v1 * inv_v))));
+                            i0 = __lsx_vand_v(i0, kMask0f);
+                            i1 = __lsx_vand_v(i1, kMask0f);
+                            __m128i ev = __lsx_vpackev_w(i1, i0);
+                            __m128i od = __lsx_vpackod_w(i1, i0);
+                            __m128i packed_w = __lsx_vor_v(ev, __lsx_vslli_w(od, 4));
+                            __m128i packed_b = __lsx_vpickev_b(
+                                __lsx_vpickev_h(packed_w, packed_w),
+                                __lsx_vpickev_h(packed_w, packed_w));
+                            uint32_t w4 = static_cast<uint32_t>(__lsx_vpickve2gr_w(packed_b, 0));
+                            std::memcpy(qout + j / 2, &w4, 4);
+                        }
+#else
+                        for (int64_t j = 0; j < 128; j += 2) {
+                            int q0 = static_cast<int>(std::lrintf(xg[j] * inv));
+                            int q1 = static_cast<int>(std::lrintf(xg[j + 1] * inv));
+                            q0 = std::max(-8, std::min(7, q0));
+                            q1 = std::max(-8, std::min(7, q1));
+                            qout[j / 2] = static_cast<uint8_t>((q0 & 0x0f) | ((q1 & 0x0f) << 4));
+                        }
+#endif
                     }
                 }
             }
@@ -254,17 +309,22 @@ struct WeightCache {
             entry.w_i8.resize(static_cast<size_t>(n) * static_cast<size_t>(k));
             entry.scale.resize(static_cast<size_t>(n));
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n >= 64)
+#pragma omp parallel if (n >= 64)
 #endif
-            for (int64_t r = 0; r < n; ++r) {
+            {
                 std::vector<float> tmp(static_cast<size_t>(k));
-                tr->to_float(raw + static_cast<size_t>(r) * row_bytes, tmp.data(), k);
-                lggpu_quant_rowwise_f32_i8(
-                    tmp.data(),
-                    entry.w_i8.data() + static_cast<size_t>(r) * static_cast<size_t>(k),
-                    entry.scale.data() + r,
-                    1,
-                    k);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+                for (int64_t r = 0; r < n; ++r) {
+                    tr->to_float(raw + static_cast<size_t>(r) * row_bytes, tmp.data(), k);
+                    lggpu_quant_rowwise_f32_i8(
+                        tmp.data(),
+                        entry.w_i8.data() + static_cast<size_t>(r) * static_cast<size_t>(k),
+                        entry.scale.data() + r,
+                        1,
+                        k);
+                }
             }
             entry.bytes = entry.w_i8.size() + entry.scale.size() * sizeof(float);
         }
@@ -621,18 +681,23 @@ void host_mul_mat_f32_raw(
     const uint8_t * wraw = static_cast<const uint8_t *>(src0->data);
     const size_t wstride = src0->nb[1];
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static) if (n >= 64)
+#pragma omp parallel if (n >= 64)
 #endif
-    for (int64_t c = 0; c < n; ++c) {
+    {
         std::vector<float> wrow(static_cast<size_t>(k));
-        tr->to_float(wraw + static_cast<size_t>(c) * wstride, wrow.data(), k);
-        for (int64_t r = 0; r < m; ++r) {
-            const float * ar = a + r * k;
-            float acc = 0.0f;
-            for (int64_t j = 0; j < k; ++j) {
-                acc += wrow[static_cast<size_t>(j)] * ar[j];
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+        for (int64_t c = 0; c < n; ++c) {
+            tr->to_float(wraw + static_cast<size_t>(c) * wstride, wrow.data(), k);
+            for (int64_t r = 0; r < m; ++r) {
+                const float * ar = a + r * k;
+                float acc = 0.0f;
+                for (int64_t j = 0; j < k; ++j) {
+                    acc += wrow[static_cast<size_t>(j)] * ar[j];
+                }
+                dst[r * n + c] = acc;
             }
-            dst[r * n + c] = acc;
         }
     }
 }
@@ -980,6 +1045,29 @@ static bool lg200_try_compute_merged_mul_mat(struct ggml_cgraph * cgraph, int st
 
     const int64_t max_merged_n = env_i64("LG200_MERGE_MAX_N", 163840);
     const int64_t max_part_macs = env_i64("LG200_MERGE_MAX_PART_MACS", 4194304);
+    const int64_t first_n = first->src[0]->ne[1];
+    if (first_n <= 0 || first_n * K > max_part_macs || first_n >= max_merged_n) {
+        return false;
+    }
+    struct ggml_tensor * next_mm = nullptr;
+    for (int j = start_idx + 1; j < cgraph->n_nodes; ++j) {
+        struct ggml_tensor * cand = cgraph->nodes[j];
+        if (!cand) break;
+        if (lg200_op_is_view_like(cand->op)) continue;
+        if (cand->op == GGML_OP_MUL_MAT && cand->src[0] && cand->src[1] &&
+            cand->src[0]->ne[0] == K && ggml_nrows(cand->src[1]) == 1 &&
+            cand->src[1]->data == src1_ptr) {
+            const int64_t nk = cand->src[0]->ne[1];
+            if (nk > 0 && nk * K <= max_part_macs && first_n + nk <= max_merged_n) {
+                next_mm = cand;
+            }
+        }
+        break;
+    }
+    if (!next_mm) {
+        return false;
+    }
+
     std::vector<struct ggml_tensor *> batch;
     std::vector<const CachedWeight *> parts;
     int64_t n_sum = 0;
