@@ -748,6 +748,9 @@ static const struct ggml_backend_buffer_i lg200_buffer_iface = {
     /* .cpy_tensor    = */ nullptr,
     /* .clear         = */ lg200_clear,
     /* .reset         = */ nullptr,
+    /* .set_tensor_n  = */ nullptr,
+    /* .get_tensor_n  = */ nullptr,
+    /* .cpy_tensor_n  = */ nullptr,
 };
 
 static const char * lg200_buft_name(ggml_backend_buffer_type_t) {
@@ -798,12 +801,14 @@ static bool lg200_is_host(ggml_backend_buffer_type_t) {
 static ggml_backend_buffer_type_t lg200_buft() {
     static ggml_backend_buffer_type buft = {
         /* .iface = */ {
-            /* .get_name       = */ lg200_buft_name,
-            /* .alloc_buffer   = */ lg200_alloc_buffer,
-            /* .get_alignment  = */ lg200_get_alignment,
-            /* .get_max_size   = */ nullptr,
-            /* .get_alloc_size = */ nullptr,
-            /* .is_host        = */ lg200_is_host,
+            /* .get_name         = */ lg200_buft_name,
+            /* .alloc_buffer     = */ lg200_alloc_buffer,
+            /* .alloc_buffer_n   = */ nullptr,
+            /* .get_alignment    = */ lg200_get_alignment,
+            /* .get_max_size     = */ nullptr,
+            /* .get_alloc_size   = */ nullptr,
+            /* .get_alloc_size_n = */ nullptr,
+            /* .is_host          = */ lg200_is_host,
         },
         /* .device  = */ nullptr,
         /* .context = */ nullptr,
@@ -1194,7 +1199,7 @@ static bool lg200_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor *
     }
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
-    if (!src0 || !src1) {
+    if (!src0 || !src1 || op->src[2] != nullptr) {
         return false;
     }
     if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(op)) {
