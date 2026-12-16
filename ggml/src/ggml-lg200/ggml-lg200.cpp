@@ -85,8 +85,7 @@ enum class PackKind {
 };
 
 struct I8Lazy {
-    std::atomic<bool> ready{false};
-    std::vector<int8_t> w_i8;
+    bool scale_ready = false;
     std::vector<float> scale;
 };
 
@@ -167,9 +166,6 @@ struct WeightCache {
         } else if (cw.kind == PackKind::Q4K || cw.kind == PackKind::Q6K) {
             if (cw.src) {
                 lggpu_blas_forget_weight(cw.src);
-            }
-            if (cw.i8_lazy && cw.i8_lazy->ready.load(std::memory_order_acquire) && !cw.i8_lazy->w_i8.empty()) {
-                lggpu_blas_forget_weight(cw.i8_lazy->w_i8.data());
             }
         }
     }
@@ -393,57 +389,26 @@ struct WeightCache {
         return result;
     }
 
-    bool ensure_lazy_i8(const CachedWeight * cw, const struct ggml_tensor * src0) {
-        if (!src0 || !cw) return false;
+    const struct ggml_type_traits * ensure_lazy_scale(const CachedWeight * cw, const struct ggml_tensor * src0) {
+        if (!src0 || !cw) return nullptr;
+        const struct ggml_type_traits * tr = ggml_get_type_traits(cw->type);
+        if (!tr || !tr->to_float || tr->blck_size <= 0 || (cw->k % tr->blck_size) != 0) {
+            return nullptr;
+        }
         std::lock_guard<std::mutex> cache_lock(mu);
         auto pos = index.find(src0->data);
         if (pos == index.end() || &*pos->second != cw || !cw->i8_lazy) {
-            return false;
+            return nullptr;
         }
         I8Lazy & lz = *cw->i8_lazy;
-        if (lz.ready.load(std::memory_order_acquire)) {
-            return !lz.w_i8.empty();
+        if (lz.scale.empty()) {
+            const size_t scale_bytes = static_cast<size_t>(cw->n) * sizeof(float);
+            lz.scale.resize(static_cast<size_t>(cw->n));
+            lz.scale_ready = false;
+            pos->second->bytes = scale_bytes;
+            total_bytes += scale_bytes;
         }
-        const struct ggml_type_traits * tr = ggml_get_type_traits(cw->type);
-        if (!tr || !tr->to_float || tr->blck_size <= 0 || (cw->k % tr->blck_size) != 0) {
-            return false;
-        }
-        const uint64_t ct0 = prof_now_ns();
-        const int64_t n = cw->n;
-        const int64_t k = cw->k;
-        const size_t row_bytes = src0 ? src0->nb[1] : cw->row_bytes;
-        const uint8_t * raw = static_cast<const uint8_t *>(cw->src);
-        const size_t cap = env_bytes_mb("LG200_WCACHE_MB", 2048);
-        const size_t row_cost = static_cast<size_t>(k) + sizeof(float);
-        if (total_bytes > cap || static_cast<size_t>(n) > (cap - total_bytes) / row_cost) {
-            return false;
-        }
-        lz.w_i8.resize(static_cast<size_t>(n) * static_cast<size_t>(k));
-        lz.scale.resize(static_cast<size_t>(n));
-        pos->second->bytes = static_cast<size_t>(n) * row_cost;
-        total_bytes += pos->second->bytes;
-#ifdef _OPENMP
-#pragma omp parallel if (n >= 64)
-#endif
-        {
-            std::vector<float> tmp(static_cast<size_t>(k));
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-            for (int64_t r = 0; r < n; ++r) {
-                tr->to_float(raw + static_cast<size_t>(r) * row_bytes, tmp.data(), k);
-                lggpu_quant_rowwise_f32_i8(
-                    tmp.data(),
-                    lz.w_i8.data() + static_cast<size_t>(r) * static_cast<size_t>(k),
-                    lz.scale.data() + r,
-                    1,
-                    k);
-            }
-        }
-        lz.ready.store(true, std::memory_order_release);
-        g_prof.conv_ns += prof_now_ns() - ct0;
-        g_prof.conv_cnt++;
-        return true;
+        return tr;
     }
 } g_wcache;
 
@@ -1046,6 +1011,86 @@ static uint64_t buffer_va_of(const struct ggml_tensor * t) {
     return ctx ? ctx->va_of(t->data) : 0;
 }
 
+struct GgmlDequantCtx {
+    const uint8_t * raw;
+    size_t row_bytes;
+    int64_t total_k;
+    const struct ggml_type_traits * tr;
+};
+
+static void ggml_dequant_rows_cb(
+    const void * user_ctx,
+    int64_t row0,
+    int64_t n_rows,
+    int64_t k0,
+    int64_t kc,
+    float * dst_f32) {
+    const GgmlDequantCtx * ctx = static_cast<const GgmlDequantCtx *>(user_ctx);
+    const int64_t bs = ctx->tr->blck_size;
+    const size_t ts = ctx->tr->type_size;
+    if ((k0 % bs) == 0 && (kc % bs) == 0) {
+        const size_t b0 = static_cast<size_t>(k0 / bs);
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const uint8_t * src_row = ctx->raw + static_cast<size_t>(row0 + r) * ctx->row_bytes + b0 * ts;
+            ctx->tr->to_float(src_row, dst_f32 + static_cast<size_t>(r) * static_cast<size_t>(kc), kc);
+        }
+        return;
+    }
+    const int64_t aligned_k0 = (k0 / bs) * bs;
+    const int64_t aligned_k1 = ((k0 + kc + bs - 1) / bs) * bs;
+    const int64_t aligned_kc = aligned_k1 - aligned_k0;
+    std::vector<float> scratch(static_cast<size_t>(aligned_kc));
+    const size_t b0 = static_cast<size_t>(aligned_k0 / bs);
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const uint8_t * src_row = ctx->raw + static_cast<size_t>(row0 + r) * ctx->row_bytes + b0 * ts;
+        ctx->tr->to_float(src_row, scratch.data(), aligned_kc);
+        std::memcpy(
+            dst_f32 + static_cast<size_t>(r) * static_cast<size_t>(kc),
+            scratch.data() + static_cast<size_t>(k0 - aligned_k0),
+            static_cast<size_t>(kc) * sizeof(float));
+    }
+}
+
+static bool run_lazy_quant_gemm(
+    const CachedWeight * cw,
+    const struct ggml_tensor * src0,
+    int64_t M,
+    int64_t N,
+    int64_t K,
+    const float * a,
+    float * dst,
+    uint64_t dst_va) {
+    const struct ggml_type_traits * tr = g_wcache.ensure_lazy_scale(cw, src0);
+    if (!tr) {
+        return false;
+    }
+    const GgmlDequantCtx dctx{
+        static_cast<const uint8_t *>(cw->src),
+        src0 ? src0->nb[1] : cw->row_bytes,
+        K,
+        tr,
+    };
+    const uint64_t t0 = prof_now_ns();
+    if (lggpu_gemm_w8a8_dequant(M, N, K, a, cw->src, ggml_dequant_rows_cb, &dctx,
+                                cw->i8_lazy->scale.data(), &cw->i8_lazy->scale_ready,
+                                dst, nullptr, dst_va, true)) {
+        g_prof.gemm_w8_ns += prof_now_ns() - t0;
+        g_prof.gemm_w8_cnt++;
+        return true;
+    }
+    if (M >= 32 && N >= 32 && lggpu_gemm_f32_preferred(M, K, N)) {
+        thread_local std::vector<float> tmp_b_f32;
+        tmp_b_f32.resize(static_cast<size_t>(N) * static_cast<size_t>(K));
+        ggml_dequant_rows_cb(&dctx, 0, N, 0, K, tmp_b_f32.data());
+        if (lggpu_gemm_f32(M, N, K, a, K, tmp_b_f32.data(), true, dst, nullptr)) {
+            g_prof.gemm_w8_ns += prof_now_ns() - t0;
+            g_prof.gemm_w8_cnt++;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool lg200_compute_mul_mat(struct ggml_tensor * node) {
     const struct ggml_tensor * src0 = node->src[0];
     const struct ggml_tensor * src1 = node->src[1];
@@ -1095,24 +1140,8 @@ static bool lg200_compute_mul_mat(struct ggml_tensor * node) {
                 return true;
             }
         }
-        if (M >= min_m && g_wcache.ensure_lazy_i8(cw, src0)) {
-            const uint64_t t0 = prof_now_ns();
-            if (lggpu_gemm_w8a8(M, N, K, a, cw->i8_lazy->w_i8.data(), cw->i8_lazy->scale.data(),
-                                dst, nullptr, dst_va, true)) {
-                g_prof.gemm_w8_ns += prof_now_ns() - t0;
-                g_prof.gemm_w8_cnt++;
-                return true;
-            }
-            if (M >= 32 && N >= 32 && lggpu_gemm_f32_preferred(M, K, N)) {
-                thread_local std::vector<float> tmp_b_f32;
-                tmp_b_f32.resize(static_cast<size_t>(N) * static_cast<size_t>(K));
-                dequant_w8_to_f32(N, K, cw->i8_lazy->w_i8.data(), cw->i8_lazy->scale.data(), tmp_b_f32.data());
-                if (lggpu_gemm_f32(M, N, K, a, K, tmp_b_f32.data(), true, dst, nullptr)) {
-                    g_prof.gemm_w8_ns += prof_now_ns() - t0;
-                    g_prof.gemm_w8_cnt++;
-                    return true;
-                }
-            }
+        if (M >= min_m && run_lazy_quant_gemm(cw, src0, M, N, K, a, dst, dst_va)) {
+            return true;
         }
         host_mul_mat_f32_raw(M, N, K, a, src0, dst);
         return true;
@@ -1143,24 +1172,8 @@ static bool lg200_compute_mul_mat(struct ggml_tensor * node) {
                 return true;
             }
         }
-        if (M >= min_m && g_wcache.ensure_lazy_i8(cw, src0)) {
-            const uint64_t t0 = prof_now_ns();
-            if (lggpu_gemm_w8a8(M, N, K, a, cw->i8_lazy->w_i8.data(), cw->i8_lazy->scale.data(),
-                                dst, nullptr, dst_va, true)) {
-                g_prof.gemm_w8_ns += prof_now_ns() - t0;
-                g_prof.gemm_w8_cnt++;
-                return true;
-            }
-            if (M >= 32 && N >= 32 && lggpu_gemm_f32_preferred(M, K, N)) {
-                thread_local std::vector<float> tmp_b_f32;
-                tmp_b_f32.resize(static_cast<size_t>(N) * static_cast<size_t>(K));
-                dequant_w8_to_f32(N, K, cw->i8_lazy->w_i8.data(), cw->i8_lazy->scale.data(), tmp_b_f32.data());
-                if (lggpu_gemm_f32(M, N, K, a, K, tmp_b_f32.data(), true, dst, nullptr)) {
-                    g_prof.gemm_w8_ns += prof_now_ns() - t0;
-                    g_prof.gemm_w8_cnt++;
-                    return true;
-                }
-            }
+        if (M >= min_m && run_lazy_quant_gemm(cw, src0, M, N, K, a, dst, dst_va)) {
+            return true;
         }
         host_mul_mat_f32_raw(M, N, K, a, src0, dst);
         return true;
