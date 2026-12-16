@@ -1071,20 +1071,30 @@ static bool lg200_compute_mul_mat(struct ggml_tensor * node) {
     }
 
     if (cw->kind == PackKind::Q4K) {
-        if (M == 1) {
-            const bool force_gpu = env_flag("LG200_FORCE_GPU", false);
+        const int64_t min_m = env_i64("LG200_MMA_MIN_M", 16);
+        const bool force_gpu = env_flag("LG200_FORCE_GPU", false);
+        const bool batch_cont = (M > 1) && (M < min_m) && env_flag("LG200_Q_BATCH", true) &&
+                                src1->ne[2] == 1 && src1->ne[3] == 1 &&
+                                ggml_is_contiguous(src1) && ggml_is_contiguous(node) &&
+                                src1->nb[1] == static_cast<size_t>(K) * sizeof(float) &&
+                                node->nb[1] == static_cast<size_t>(N) * sizeof(float);
+        if (M == 1 || batch_cont) {
             if (force_gpu || lggpu_gemv_q4k_preferred(N, K)) {
                 const uint64_t t0 = prof_now_ns();
-                if (lggpu_gemv_q4k(N, K, cw->src, a, dst, nullptr, dst_va)) {
+                const bool ok = (M == 1)
+                                    ? lggpu_gemv_q4k(N, K, cw->src, a, dst, nullptr, dst_va)
+                                    : lggpu_gemv_q4k_batch(M, N, K, cw->src, a, K, dst, N, nullptr);
+                if (ok) {
                     g_prof.gemv_q4k_ns += prof_now_ns() - t0;
                     g_prof.gemv_q4k_cnt++;
                     return true;
                 }
             }
-            host_mul_mat_f32_raw(M, N, K, a, src0, dst);
-            return true;
+            if (M == 1) {
+                host_mul_mat_f32_raw(M, N, K, a, src0, dst);
+                return true;
+            }
         }
-        const int64_t min_m = env_i64("LG200_MMA_MIN_M", 16);
         if (M >= min_m && g_wcache.ensure_lazy_i8(cw, src0)) {
             const uint64_t t0 = prof_now_ns();
             if (lggpu_gemm_w8a8(M, N, K, a, cw->i8_lazy->w_i8.data(), cw->i8_lazy->scale.data(),
@@ -1109,20 +1119,30 @@ static bool lg200_compute_mul_mat(struct ggml_tensor * node) {
     }
 
     if (cw->kind == PackKind::Q6K) {
-        if (M == 1) {
-            const bool force_gpu = env_flag("LG200_FORCE_GPU", false);
+        const int64_t min_m = env_i64("LG200_MMA_MIN_M", 16);
+        const bool force_gpu = env_flag("LG200_FORCE_GPU", false);
+        const bool batch_cont = (M > 1) && (M < min_m) && env_flag("LG200_Q_BATCH", true) &&
+                                src1->ne[2] == 1 && src1->ne[3] == 1 &&
+                                ggml_is_contiguous(src1) && ggml_is_contiguous(node) &&
+                                src1->nb[1] == static_cast<size_t>(K) * sizeof(float) &&
+                                node->nb[1] == static_cast<size_t>(N) * sizeof(float);
+        if (M == 1 || batch_cont) {
             if (force_gpu || lggpu_gemv_q6k_preferred(N, K)) {
                 const uint64_t t0 = prof_now_ns();
-                if (lggpu_gemv_q6k(N, K, cw->src, a, dst, nullptr, dst_va)) {
+                const bool ok = (M == 1)
+                                    ? lggpu_gemv_q6k(N, K, cw->src, a, dst, nullptr, dst_va)
+                                    : lggpu_gemv_q6k_batch(M, N, K, cw->src, a, K, dst, N, nullptr);
+                if (ok) {
                     g_prof.gemv_q6k_ns += prof_now_ns() - t0;
                     g_prof.gemv_q6k_cnt++;
                     return true;
                 }
             }
-            host_mul_mat_f32_raw(M, N, K, a, src0, dst);
-            return true;
+            if (M == 1) {
+                host_mul_mat_f32_raw(M, N, K, a, src0, dst);
+                return true;
+            }
         }
-        const int64_t min_m = env_i64("LG200_MMA_MIN_M", 16);
         if (M >= min_m && g_wcache.ensure_lazy_i8(cw, src0)) {
             const uint64_t t0 = prof_now_ns();
             if (lggpu_gemm_w8a8(M, N, K, a, cw->i8_lazy->w_i8.data(), cw->i8_lazy->scale.data(),
@@ -1167,24 +1187,35 @@ static bool lg200_compute_mul_mat(struct ggml_tensor * node) {
     }
 
     if (cw->kind == PackKind::I8) {
-        if (M == 1) {
-            const bool force_gpu = env_flag("LG200_FORCE_GPU", false);
+        const int64_t min_m = env_i64("LG200_MMA_MIN_M", 16);
+        const bool force_gpu = env_flag("LG200_FORCE_GPU", false);
+        const bool batch_cont = (M > 1) && (M < min_m) && env_flag("LG200_Q_BATCH", true) &&
+                                src1->ne[2] == 1 && src1->ne[3] == 1 &&
+                                ggml_is_contiguous(src1) && ggml_is_contiguous(node) &&
+                                src1->nb[1] == static_cast<size_t>(K) * sizeof(float) &&
+                                node->nb[1] == static_cast<size_t>(N) * sizeof(float);
+        if (M == 1 || batch_cont) {
             if (force_gpu || lggpu_gemv_i8_preferred(N, K)) {
                 const uint64_t t0 = prof_now_ns();
-                if (lggpu_gemv_i8(N, K, cw->w_i8.data(), cw->scale.data(), a, dst,
-                                  nullptr, 0, dst_va)) {
+                const bool ok = (M == 1)
+                                    ? lggpu_gemv_i8(N, K, cw->w_i8.data(), cw->scale.data(), a, dst,
+                                                    nullptr, 0, dst_va)
+                                    : lggpu_gemv_i8_batch(M, N, K, cw->w_i8.data(), cw->scale.data(),
+                                                          a, K, dst, N, nullptr);
+                if (ok) {
                     g_prof.gemv_i8_ns += prof_now_ns() - t0;
                     g_prof.gemv_i8_cnt++;
                     return true;
                 }
             }
-            const uint64_t t0 = prof_now_ns();
-            host_mul_mat_f32_from_w8(M, N, K, a, cw->w_i8.data(), cw->scale.data(), dst);
-            g_prof.fb_w8_ns += prof_now_ns() - t0;
-            g_prof.fb_w8_cnt++;
-            return true;
+            if (M == 1) {
+                const uint64_t t0 = prof_now_ns();
+                host_mul_mat_f32_from_w8(M, N, K, a, cw->w_i8.data(), cw->scale.data(), dst);
+                g_prof.fb_w8_ns += prof_now_ns() - t0;
+                g_prof.fb_w8_cnt++;
+                return true;
+            }
         }
-        const int64_t min_m = env_i64("LG200_MMA_MIN_M", 16);
         if (M >= min_m) {
             const uint64_t t0 = prof_now_ns();
             if (lggpu_gemm_w8a8(M, N, K, a, cw->w_i8.data(), cw->scale.data(),
@@ -1270,8 +1301,19 @@ static bool lg200_try_compute_merged_mul_mat(struct ggml_cgraph * cgraph, int st
     }
     const int64_t M = ggml_nrows(first->src[1]);
     const int64_t K = first->src[0]->ne[0];
-    if (M != 1 || K < 256 || K > kLg200KMax) {
+    const int64_t min_m = env_i64("LG200_MMA_MIN_M", 16);
+    const int64_t q_batch_max_m = env_i64("LG200_Q_BATCH_MAX_M", 15);
+    if (M <= 0 || K < 256 || K > kLg200KMax) {
         return false;
+    }
+    if (M > 1) {
+        if (!env_flag("LG200_Q_BATCH", true) || M >= min_m || M > q_batch_max_m ||
+            first->src[1]->ne[2] != 1 || first->src[1]->ne[3] != 1 ||
+            !ggml_is_contiguous(first->src[1]) || !ggml_is_contiguous(first) ||
+            first->src[1]->nb[1] != static_cast<size_t>(K) * sizeof(float) ||
+            first->nb[1] != static_cast<size_t>(first->src[0]->ne[1]) * sizeof(float)) {
+            return false;
+        }
     }
     const void * src1_ptr = first->src[1]->data;
     const size_t src1_bytes = ggml_nbytes(first->src[1]);
@@ -1310,7 +1352,8 @@ static bool lg200_try_compute_merged_mul_mat(struct ggml_cgraph * cgraph, int st
     std::vector<struct ggml_tensor *> pending_ops;
     int64_t n_sum = first_n;
     int last_mm_idx = start_idx;
-    const bool allow_ffn_lookahead = env_flag("LG200_FUSE_FFN", true) && env_flag("LG200_MERGE_ACROSS_ROPE", true);
+    const bool allow_ffn_lookahead =
+        (M == 1) && env_flag("LG200_FUSE_FFN", true) && env_flag("LG200_MERGE_ACROSS_ROPE", true);
     int pending_non_view = 0;
     int pending_deferred_mm = 0;
 
@@ -1334,6 +1377,9 @@ static bool lg200_try_compute_merged_mul_mat(struct ggml_cgraph * cgraph, int st
             cand->src[1]->data == src1_ptr) {
             const int64_t nk = cand->src[0]->ne[1];
             if (nk <= 0 || nk * K > max_part_macs) {
+                break;
+            }
+            if (M > 1 && (!ggml_is_contiguous(cand) || cand->nb[1] != static_cast<size_t>(nk) * sizeof(float))) {
                 break;
             }
             const size_t dst_bytes = ggml_nbytes(cand);
@@ -1463,19 +1509,32 @@ static bool lg200_try_compute_merged_mul_mat(struct ggml_cgraph * cgraph, int st
             return false;
         }
         int64_t n_list[4] = {};
+        int64_t y_stride_list[4] = {};
         const void * w_list[4] = {};
         float * y_list[4] = {};
         for (size_t idx = 0; idx < batch.size(); ++idx) {
             n_list[idx] = parts[idx]->n;
+            y_stride_list[idx] = parts[idx]->n;
             w_list[idx] = parts[idx]->src;
             y_list[idx] = static_cast<float *>(batch[idx]->data);
         }
         const uint64_t t0 = prof_now_ns();
-        const bool ok = (batch_kind == PackKind::Q4K)
-                            ? lggpu_gemv_q4k_multi(static_cast<int>(batch.size()), n_list, K, w_list,
-                                                   static_cast<const float *>(src1_ptr), y_list, nullptr)
-                            : lggpu_gemv_q6k_multi(static_cast<int>(batch.size()), n_list, K, w_list,
-                                                   static_cast<const float *>(src1_ptr), y_list, nullptr);
+        bool ok = false;
+        if (M == 1) {
+            ok = (batch_kind == PackKind::Q4K)
+                     ? lggpu_gemv_q4k_multi(static_cast<int>(batch.size()), n_list, K, w_list,
+                                            static_cast<const float *>(src1_ptr), y_list, nullptr)
+                     : lggpu_gemv_q6k_multi(static_cast<int>(batch.size()), n_list, K, w_list,
+                                            static_cast<const float *>(src1_ptr), y_list, nullptr);
+        } else {
+            ok = (batch_kind == PackKind::Q4K)
+                     ? lggpu_gemv_q4k_multi_batch(static_cast<int>(batch.size()), M, n_list, K, w_list,
+                                                  static_cast<const float *>(src1_ptr), K,
+                                                  y_list, y_stride_list, nullptr)
+                     : lggpu_gemv_q6k_multi_batch(static_cast<int>(batch.size()), M, n_list, K, w_list,
+                                                  static_cast<const float *>(src1_ptr), K,
+                                                  y_list, y_stride_list, nullptr);
+        }
         if (!ok) {
             return false;
         }
@@ -1513,22 +1572,39 @@ static bool lg200_try_compute_merged_mul_mat(struct ggml_cgraph * cgraph, int st
 
     const uint64_t t0 = prof_now_ns();
     thread_local std::vector<float> y_buf;
-    const size_t y_cap = static_cast<size_t>(std::max(n_sum, n_pad));
+    const size_t y_cap = static_cast<size_t>(M) * static_cast<size_t>(std::max(n_sum, n_pad));
     if (y_buf.size() < y_cap) {
         y_buf.resize(y_cap);
     }
 
-    if (!lggpu_gemv_i8(n_sum, K, mw->w_i8.data(), mw->scale.data(),
-                       static_cast<const float *>(src1_ptr), y_buf.data(),
-                       nullptr, 0, 0)) {
-        return false;
-    }
-
-    int64_t off = 0;
-    for (struct ggml_tensor * node : batch) {
-        const int64_t nj = node->src[0]->ne[1];
-        std::memcpy(node->data, y_buf.data() + off, static_cast<size_t>(nj) * sizeof(float));
-        off += nj;
+    if (M == 1) {
+        if (!lggpu_gemv_i8(n_sum, K, mw->w_i8.data(), mw->scale.data(),
+                           static_cast<const float *>(src1_ptr), y_buf.data(),
+                           nullptr, 0, 0)) {
+            return false;
+        }
+        int64_t off = 0;
+        for (struct ggml_tensor * node : batch) {
+            const int64_t nj = node->src[0]->ne[1];
+            std::memcpy(node->data, y_buf.data() + off, static_cast<size_t>(nj) * sizeof(float));
+            off += nj;
+        }
+    } else {
+        if (!lggpu_gemv_i8_batch(M, n_sum, K, mw->w_i8.data(), mw->scale.data(),
+                                 static_cast<const float *>(src1_ptr), K,
+                                 y_buf.data(), n_sum, nullptr)) {
+            return false;
+        }
+        int64_t off = 0;
+        for (struct ggml_tensor * node : batch) {
+            const int64_t nj = node->src[0]->ne[1];
+            float * ndst = static_cast<float *>(node->data);
+            for (int64_t r = 0; r < M; ++r) {
+                std::memcpy(ndst + r * nj, y_buf.data() + r * n_sum + off,
+                            static_cast<size_t>(nj) * sizeof(float));
+            }
+            off += nj;
+        }
     }
     for (struct ggml_tensor * op : skipped_ops) {
         if (lg200_op_is_view_like(op->op)) continue;
