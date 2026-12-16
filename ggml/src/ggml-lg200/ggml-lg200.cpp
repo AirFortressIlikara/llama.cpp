@@ -512,6 +512,31 @@ struct MergedGemvCache {
         release_doomed(doomed);
     }
 
+    size_t trim_idle(size_t target_bytes) {
+        std::vector<std::shared_ptr<MergedWeight>> doomed;
+        size_t freed = 0;
+        {
+            std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+            if (!lk.owns_lock()) {
+                return 0;
+            }
+            for (auto it = lru.end(); it != lru.begin() && freed < target_bytes;) {
+                auto cur = std::prev(it);
+                if (cur->use_count() == 1) {
+                    freed += (*cur)->bytes;
+                    total_bytes -= (*cur)->bytes;
+                    index.erase((*cur)->key);
+                    doomed.push_back(std::move(*cur));
+                    it = lru.erase(cur);
+                } else {
+                    it = cur;
+                }
+            }
+        }
+        release_doomed(doomed);
+        return freed;
+    }
+
     std::shared_ptr<const MergedWeight> get_or_build(
         int64_t k,
         const std::vector<const CachedWeight *> & parts) {
@@ -832,10 +857,15 @@ static void lg200_wcache_invalidate_cb(const void * cpu_lo, size_t size, void *)
     g_wcache.invalidate_range(lo, lo + static_cast<uintptr_t>(size));
 }
 
+static size_t lg200_mcache_trim_cb(size_t target_bytes, void *) {
+    return g_mcache.trim_idle(target_bytes);
+}
+
 static void ensure_lg200_cache_hook() {
     static std::once_flag once;
     std::call_once(once, []() {
         lggpu_rt_cache_register(&lg200_wcache_invalidate_cb, nullptr);
+        lggpu_rt_cache_register_trim(&lg200_mcache_trim_cb, nullptr);
     });
 }
 
