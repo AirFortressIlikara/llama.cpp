@@ -14,3 +14,10 @@ ggml_add_backend_library(ggml-lg200
 )
 
 target_link_libraries(ggml-lg200 PRIVATE lggpu_blas lggpu_rt ${CMAKE_DL_LIBS})
+
+if (GGML_OPENMP)
+    find_package(OpenMP QUIET COMPONENTS CXX)
+    if (TARGET OpenMP::OpenMP_CXX)
+        target_link_libraries(ggml-lg200 PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+endif()

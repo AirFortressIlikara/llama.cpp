@@ -373,6 +373,14 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+if (TARGET ggml-lg200)
+    set(LG200_REPLAY_SOURCE "" CACHE FILEPATH "Optional source for the LG200 fixed-prefix replay tool")
+    if (LG200_REPLAY_SOURCE)
+        add_executable(cache-replay EXCLUDE_FROM_ALL "${LG200_REPLAY_SOURCE}")
+        target_link_libraries(cache-replay PRIVATE llama ggml Threads::Threads)
+    endif()
+endif()
+
 # the internal ops of the MoE expert cache, on the devices that have them
 llama_build_and_test(test-moe-cache-ops.cpp LINK ggml)
 
