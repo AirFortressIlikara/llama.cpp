@@ -1373,7 +1373,7 @@ static bool lg200_try_compute_merged_mul_mat(struct ggml_cgraph * cgraph, int st
             break;
         }
         if (cand->op == GGML_OP_MUL_MAT && cand->src[0] && cand->src[1] &&
-            cand->src[0]->ne[0] == K && ggml_nrows(cand->src[1]) == 1 &&
+            cand->src[0]->ne[0] == K && ggml_nrows(cand->src[1]) == M &&
             cand->src[1]->data == src1_ptr) {
             const int64_t nk = cand->src[0]->ne[1];
             if (nk <= 0 || nk * K > max_part_macs) {
