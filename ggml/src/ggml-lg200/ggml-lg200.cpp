@@ -37,36 +37,16 @@ namespace {
 
 constexpr int64_t kLg200KMax = 18944;
 
-size_t env_bytes_mb(const char * name, size_t def_mb) {
-    const char * s = std::getenv(name);
-    if (s && *s) {
-        char * end = nullptr;
-        long mb = std::strtol(s, &end, 10);
-        if (end && *end == '\0' && mb >= 16) {
-            return static_cast<size_t>(mb) << 20;
-        }
-    }
-    return def_mb << 20;
+inline size_t env_bytes_mb(const char * name, size_t def_mb) {
+    return lggpu_rt_env_mb_bytes(name, 10, 16, 1ll << 20, def_mb << 20);
 }
 
-bool env_flag(const char * name, bool def_val) {
-    const char * s = std::getenv(name);
-    if (!s || !*s) {
-        return def_val;
-    }
-    return s[0] != '0';
+inline bool env_flag(const char * name, bool def_val) {
+    return lggpu_rt_env_on_unless_zero(name, def_val);
 }
 
-int64_t env_i64(const char * name, int64_t def_val) {
-    const char * s = std::getenv(name);
-    if (s && *s) {
-        char * end = nullptr;
-        long long v = std::strtoll(s, &end, 10);
-        if (end && *end == '\0') {
-            return static_cast<int64_t>(v);
-        }
-    }
-    return def_val;
+inline int64_t env_i64(const char * name, int64_t def_val) {
+    return lggpu_rt_env_i64(name, 10, INT64_MIN, INT64_MAX, def_val);
 }
 
 ggml_guid_t lg200_guid() {
