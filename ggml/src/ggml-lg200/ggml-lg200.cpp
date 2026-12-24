@@ -1822,20 +1822,7 @@ static bool lg200_compute_1d_binop(struct ggml_tensor * node, bool is_mul) {
     const float * b = static_cast<const float *>(node->src[1]->data);
     float * dst = static_cast<float *>(node->data);
     const int64_t n = node->ne[0];
-    int64_t i = 0;
-#if defined(__loongarch_sx)
-    for (; i + 4 <= n; i += 4) {
-        __m128 va, vb;
-        std::memcpy(&va, a + i, 16);
-        std::memcpy(&vb, b + i, 16);
-        __m128 vc = is_mul ? __lsx_vfmul_s(va, vb) : __lsx_vfadd_s(va, vb);
-        std::memcpy(dst + i, &vc, 16);
-    }
-#endif
-    for (; i < n; ++i) {
-        dst[i] = is_mul ? (a[i] * b[i]) : (a[i] + b[i]);
-    }
-    return true;
+    return is_mul ? lggpu_mul_f32(dst, a, b, n) : lggpu_add_f32(dst, a, b, n);
 }
 
 static bool lg200_compute_1d_rms_norm(struct ggml_tensor * node) {
@@ -1845,47 +1832,7 @@ static bool lg200_compute_1d_rms_norm(struct ggml_tensor * node) {
     const int64_t n = node->ne[0];
     float eps = 0.0f;
     std::memcpy(&eps, node->op_params, sizeof(float));
-    double sum = 0.0;
-#if defined(__loongarch_sx)
-    __m128 vsum0 = (__m128)__lsx_vldi(0);
-    __m128 vsum1 = (__m128)__lsx_vldi(0);
-    int64_t i = 0;
-    for (; i + 8 <= n; i += 8) {
-        __m128 x0, x1;
-        std::memcpy(&x0, x + i, 16);
-        std::memcpy(&x1, x + i + 4, 16);
-        vsum0 = __lsx_vfmadd_s(x0, x0, vsum0);
-        vsum1 = __lsx_vfmadd_s(x1, x1, vsum1);
-    }
-    __m128 vsum = __lsx_vfadd_s(vsum0, vsum1);
-    float tmp[4];
-    std::memcpy(tmp, &vsum, 16);
-    sum = static_cast<double>(tmp[0] + tmp[1] + tmp[2] + tmp[3]);
-    for (; i < n; ++i) {
-        sum += static_cast<double>(x[i]) * static_cast<double>(x[i]);
-    }
-#else
-    for (int64_t i = 0; i < n; ++i) {
-        sum += static_cast<double>(x[i]) * static_cast<double>(x[i]);
-    }
-#endif
-    const float scale = 1.0f / std::sqrt(static_cast<float>(sum / static_cast<double>(n)) + eps);
-    int64_t j = 0;
-#if defined(__loongarch_sx)
-    using v4f_lsx = float __attribute__((vector_size(16)));
-    const v4f_lsx vscale_v = {scale, scale, scale, scale};
-    const __m128 vscale = (__m128)vscale_v;
-    for (; j + 4 <= n; j += 4) {
-        __m128 vx;
-        std::memcpy(&vx, x + j, 16);
-        __m128 vy = __lsx_vfmul_s(vx, vscale);
-        std::memcpy(y + j, &vy, 16);
-    }
-#endif
-    for (; j < n; ++j) {
-        y[j] = x[j] * scale;
-    }
-    return true;
+    return lggpu_rmsnorm_f32(y, x, nullptr, 1, n, eps);
 }
 
 static bool lg200_compute_1d_swiglu(struct ggml_tensor * node) {
@@ -1901,48 +1848,7 @@ static bool lg200_compute_1d_swiglu(struct ggml_tensor * node) {
         u += swapped ? 0 : nc;
     }
     float * dst = static_cast<float *>(node->data);
-    int64_t i = 0;
-#if defined(__loongarch_sx)
-    using v4f_lsx = float __attribute__((vector_size(16)));
-    const __m128 v_one   = (__m128)v4f_lsx{1.0f, 1.0f, 1.0f, 1.0f};
-    const __m128 v_minz  = (__m128)v4f_lsx{-87.3f, -87.3f, -87.3f, -87.3f};
-    const __m128 v_maxz  = (__m128)v4f_lsx{88.0f, 88.0f, 88.0f, 88.0f};
-    const __m128 v_log2e = (__m128)v4f_lsx{1.4426950408889634f, 1.4426950408889634f, 1.4426950408889634f, 1.4426950408889634f};
-    const __m128 v_ln2hi = (__m128)v4f_lsx{-0.693359375f, -0.693359375f, -0.693359375f, -0.693359375f};
-    const __m128 v_ln2lo = (__m128)v4f_lsx{2.12194440e-4f, 2.12194440e-4f, 2.12194440e-4f, 2.12194440e-4f};
-    const __m128 v_c5    = (__m128)v4f_lsx{0.008333334f, 0.008333334f, 0.008333334f, 0.008333334f};
-    const __m128 v_c4    = (__m128)v4f_lsx{0.041666668f, 0.041666668f, 0.041666668f, 0.041666668f};
-    const __m128 v_c3    = (__m128)v4f_lsx{0.16666667f, 0.16666667f, 0.16666667f, 0.16666667f};
-    const __m128 v_c2    = (__m128)v4f_lsx{0.5f, 0.5f, 0.5f, 0.5f};
-    const __m128i v_127  = __lsx_vreplgr2vr_w(127);
-    const __m128 v_zero  = (__m128)__lsx_vldi(0);
-    for (; i + 4 <= nc; i += 4) {
-        __m128 vx, vu;
-        std::memcpy(&vx, g + i, 16);
-        std::memcpy(&vu, u + i, 16);
-        __m128 vz = __lsx_vfsub_s(v_zero, vx);
-        vz = __lsx_vfmax_s(v_minz, __lsx_vfmin_s(v_maxz, vz));
-        __m128 vn = __lsx_vfrint_s(__lsx_vfmul_s(vz, v_log2e));
-        __m128 vf = __lsx_vfmadd_s(vn, v_ln2hi, vz);
-        vf = __lsx_vfmadd_s(vn, v_ln2lo, vf);
-        __m128 vp = __lsx_vfmadd_s(vf, v_c5, v_c4);
-        vp = __lsx_vfmadd_s(vf, vp, v_c3);
-        vp = __lsx_vfmadd_s(vf, vp, v_c2);
-        vp = __lsx_vfmadd_s(vf, vp, v_one);
-        vp = __lsx_vfmadd_s(vf, vp, v_one);
-        __m128i ni = __lsx_vadd_w(__lsx_vftint_w_s(vn), v_127);
-        __m128 pow2 = (__m128)__lsx_vslli_w(ni, 23);
-        __m128 exp_neg = __lsx_vfmul_s(vp, pow2);
-        __m128 silu = __lsx_vfdiv_s(vx, __lsx_vfadd_s(v_one, exp_neg));
-        __m128 vy = __lsx_vfmul_s(silu, vu);
-        std::memcpy(dst + i, &vy, 16);
-    }
-#endif
-    for (; i < nc; ++i) {
-        const float xi = g[i];
-        dst[i] = (xi / (1.0f + std::exp(-xi))) * u[i];
-    }
-    return true;
+    return lggpu_swiglu_f32(dst, g, u, nc);
 }
 
 static enum ggml_status lg200_graph_compute(ggml_backend_t, struct ggml_cgraph * cgraph) {
