@@ -117,6 +117,87 @@ static inline __m128i mul_sum_i8_pairs(const __m128i x, const __m128i y) {
     const __m128i ones = __lsx_vreplgr2vr_h(1);
     return lsx_madd_h(ones, dot);
 }
+
+// horizontally add 4 floats
+static inline float hsum_float_4(const __m128 x) {
+    __m128 res = __lsx_vfadd_s(x, (__m128)__lsx_vbsrl_v((__m128i)x, 8));
+    res = __lsx_vfadd_s(res, (__m128)__lsx_vbsrl_v((__m128i)res, 4));
+    return ((v4f32)res)[0];
+}
+
+// horizontally add 4 int32_t
+static inline int hsum_i32_4(const __m128i a) {
+    __m128i ev = __lsx_vpickev_w(a, a);
+    __m128i od = __lsx_vpickod_w(a, a);
+    __m128i sum64 = __lsx_vadd_w(ev, od);
+
+    int sum64_1, sum64_2;
+    sum64_1 = __lsx_vpickve2gr_w(sum64, 0);
+    sum64_2 = __lsx_vpickve2gr_w(sum64, 1);
+
+    return sum64_1 + sum64_2;
+}
+
+static inline __m128i lsx_madd_h_b(const __m128i a, const __m128i b) {
+    const __m128i tmp1 = __lsx_vmulwev_h_b(a, b);
+    const __m128i tmp2 = __lsx_vmulwod_h_b(a, b);
+    return __lsx_vadd_h(tmp1, tmp2);
+}
+
+static inline __m128 lsx_sum_i16_pairs_float(const __m128i x) {
+    const __m128i v = __lsx_vpackod_h(x, x);
+    const __m128i summed_pairs = __lsx_vaddwev_w_h(x, v);
+    return __lsx_vffint_s_w(summed_pairs);
+}
+
+static inline __m128 lsx_mul_sum_us8_pairs_float(const __m128i ax, const __m128i sy) {
+    const __m128i dot = lsx_maddubs_h(ax, sy);
+    return lsx_sum_i16_pairs_float(dot);
+}
+
+static inline __m128 lsx_mul_sum_i8_pairs_float(const __m128i x, const __m128i y) {
+    const __m128i dot = lsx_madd_h_b(x, y);
+    return lsx_sum_i16_pairs_float(dot);
+}
+
+// spread 16 bits to 16 bytes { 0x00, 0xFF }
+static inline __m128i lsx_bytes_from_bits_16(const uint8_t * x) {
+    uint16_t x16;
+    memcpy(&x16, x, sizeof(uint16_t));
+    const __m128i shuf_mask = (__m128i)(v2i64){0x0000000000000000LL, 0x0101010101010101LL};
+    __m128i bytes = __lsx_vshuf_b(__lsx_vldi(0), __lsx_vreplgr2vr_h(x16), shuf_mask);
+    const __m128i bit_mask = __lsx_vreplgr2vr_d(0x7fbfdfeff7fbfdfeULL);
+    bytes = __lsx_vor_v(bytes, bit_mask);
+    return __lsx_vseq_b(bytes, __lsx_vreplgr2vr_d(-1));
+}
+
+static inline __m128i lsx_vreplvei_h(const __m128i a, const unsigned int b) {
+    switch (b) {
+        case 0: return __lsx_vreplvei_h(a, 0);
+        case 1: return __lsx_vreplvei_h(a, 1);
+        case 2: return __lsx_vreplvei_h(a, 2);
+        case 3: return __lsx_vreplvei_h(a, 3);
+        case 4: return __lsx_vreplvei_h(a, 4);
+        case 5: return __lsx_vreplvei_h(a, 5);
+        case 6: return __lsx_vreplvei_h(a, 6);
+        case 7: return __lsx_vreplvei_h(a, 7);
+        default: __builtin_unreachable();
+    }
+}
+
+static inline __m128i lsx_vandi_b_bit(const __m128i a, const unsigned int b) {
+    switch (b) {
+        case 0: return __lsx_vandi_b(a, 1 << 0);
+        case 1: return __lsx_vandi_b(a, 1 << 1);
+        case 2: return __lsx_vandi_b(a, 1 << 2);
+        case 3: return __lsx_vandi_b(a, 1 << 3);
+        case 4: return __lsx_vandi_b(a, 1 << 4);
+        case 5: return __lsx_vandi_b(a, 1 << 5);
+        case 6: return __lsx_vandi_b(a, 1 << 6);
+        case 7: return __lsx_vandi_b(a, 1 << 7);
+        default: __builtin_unreachable();
+    }
+}
 #endif
 
 #if defined(__loongarch_asx)
@@ -366,19 +447,6 @@ static inline int hsum_i32_8(const __m256i a) {
     return  sum64_1 + sum64_2;
 }
 
-// horizontally add 4 int32_t
-static inline int hsum_i32_4(const __m128i a) {
-    __m128i ev = __lsx_vpickev_w(a, a);
-    __m128i od = __lsx_vpickod_w(a, a);
-    __m128i sum64 = __lsx_vadd_w(ev, od);
-
-    int sum64_1, sum64_2;
-    sum64_1 = __lsx_vpickve2gr_w(sum64, 0);
-    sum64_2 = __lsx_vpickve2gr_w(sum64, 1);
-
-    return  sum64_1 + sum64_2;
-}
-
 // spread 32 bits to 32 bytes { 0x00, 0xFF }
 static inline __m256i bytes_from_bits_32(const uint8_t * x) {
 
@@ -513,6 +581,52 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
         __lsx_vst(ni4, (__m128i *)(y[i].qs + 16), 0);
 
     }
+#elif defined(__loongarch_sx)
+    const __m128i sign_bit = (__m128i)__lsx_vreplfr2vr_s(-0.0f);
+    for (int i = 0; i < nb; i++) {
+        __m128 v0 = (__m128)__lsx_vld(x, 0);
+        __m128 v1 = (__m128)__lsx_vld(x, 16);
+        __m128 v2 = (__m128)__lsx_vld(x, 32);
+        __m128 v3 = (__m128)__lsx_vld(x, 48);
+        __m128 v4 = (__m128)__lsx_vld(x, 64);
+        __m128 v5 = (__m128)__lsx_vld(x, 80);
+        __m128 v6 = (__m128)__lsx_vld(x, 96);
+        __m128 v7 = (__m128)__lsx_vld(x, 112);
+        x += 32;
+
+        __m128 m0 = __lsx_vfmax_s((__m128)__lsx_vandn_v(sign_bit, (__m128i)v0), (__m128)__lsx_vandn_v(sign_bit, (__m128i)v1));
+        __m128 m1 = __lsx_vfmax_s((__m128)__lsx_vandn_v(sign_bit, (__m128i)v2), (__m128)__lsx_vandn_v(sign_bit, (__m128i)v3));
+        __m128 m2 = __lsx_vfmax_s((__m128)__lsx_vandn_v(sign_bit, (__m128i)v4), (__m128)__lsx_vandn_v(sign_bit, (__m128i)v5));
+        __m128 m3 = __lsx_vfmax_s((__m128)__lsx_vandn_v(sign_bit, (__m128i)v6), (__m128)__lsx_vandn_v(sign_bit, (__m128i)v7));
+        __m128 max4 = __lsx_vfmax_s(__lsx_vfmax_s(m0, m1), __lsx_vfmax_s(m2, m3));
+        max4 = __lsx_vfmax_s(max4, (__m128)__lsx_vpickod_d((__m128i)max4, (__m128i)max4));
+        max4 = __lsx_vfmax_s(max4, (__m128)__lsx_vbsrl_v((__m128i)max4, 4));
+        const float max_scalar = ((v4f32)max4)[0];
+
+        const float d = max_scalar / 127.f;
+        y[i].d = GGML_CPU_FP32_TO_FP16(d);
+        const float id = (max_scalar != 0.0f) ? 127.f / max_scalar : 0.0f;
+        const __m128 mul = __lsx_vreplfr2vr_s(id);
+
+        __m128i i0 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v0, mul));
+        __m128i i1 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v1, mul));
+        __m128i i2 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v2, mul));
+        __m128i i3 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v3, mul));
+        __m128i i4 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v4, mul));
+        __m128i i5 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v5, mul));
+        __m128i i6 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v6, mul));
+        __m128i i7 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v7, mul));
+
+        __m128i ni0 = lsx_packs_w(i0, i1);
+        __m128i ni2 = lsx_packs_w(i2, i3);
+        __m128i ni4 = lsx_packs_w(i4, i5);
+        __m128i ni6 = lsx_packs_w(i6, i7);
+        ni0 = lsx_packs_h(ni0, ni2);
+        ni4 = lsx_packs_h(ni4, ni6);
+
+        __lsx_vst(ni0, (__m128i *)(y[i].qs +  0), 0);
+        __lsx_vst(ni4, (__m128i *)(y[i].qs + 16), 0);
+    }
 #else
     GGML_UNUSED(nb);
     // scalar
@@ -591,6 +705,56 @@ void quantize_row_q8_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
         __lsx_vst(ni0, (__m128i *)(y[i].qs +  0), 0);
         __lsx_vst(ni4, (__m128i *)(y[i].qs + 16), 0);
     }
+#elif defined(__loongarch_sx)
+    const __m128i sign_bit = (__m128i)__lsx_vreplfr2vr_s(-0.0f);
+    for (int i = 0; i < nb; i++) {
+        __m128 v0 = (__m128)__lsx_vld(x, 0);
+        __m128 v1 = (__m128)__lsx_vld(x, 16);
+        __m128 v2 = (__m128)__lsx_vld(x, 32);
+        __m128 v3 = (__m128)__lsx_vld(x, 48);
+        __m128 v4 = (__m128)__lsx_vld(x, 64);
+        __m128 v5 = (__m128)__lsx_vld(x, 80);
+        __m128 v6 = (__m128)__lsx_vld(x, 96);
+        __m128 v7 = (__m128)__lsx_vld(x, 112);
+        x += 32;
+
+        __m128 m0 = __lsx_vfmax_s((__m128)__lsx_vandn_v(sign_bit, (__m128i)v0), (__m128)__lsx_vandn_v(sign_bit, (__m128i)v1));
+        __m128 m1 = __lsx_vfmax_s((__m128)__lsx_vandn_v(sign_bit, (__m128i)v2), (__m128)__lsx_vandn_v(sign_bit, (__m128i)v3));
+        __m128 m2 = __lsx_vfmax_s((__m128)__lsx_vandn_v(sign_bit, (__m128i)v4), (__m128)__lsx_vandn_v(sign_bit, (__m128i)v5));
+        __m128 m3 = __lsx_vfmax_s((__m128)__lsx_vandn_v(sign_bit, (__m128i)v6), (__m128)__lsx_vandn_v(sign_bit, (__m128i)v7));
+        __m128 max4 = __lsx_vfmax_s(__lsx_vfmax_s(m0, m1), __lsx_vfmax_s(m2, m3));
+        max4 = __lsx_vfmax_s(max4, (__m128)__lsx_vpickod_d((__m128i)max4, (__m128i)max4));
+        max4 = __lsx_vfmax_s(max4, (__m128)__lsx_vbsrl_v((__m128i)max4, 4));
+        const float max_scalar = ((v4f32)max4)[0];
+
+        const float d = max_scalar / 127.f;
+        y[i].d = GGML_CPU_FP32_TO_FP16(d);
+        const float id = (max_scalar != 0.0f) ? 127.f / max_scalar : 0.0f;
+        const __m128 mul = __lsx_vreplfr2vr_s(id);
+
+        __m128i i0 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v0, mul));
+        __m128i i1 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v1, mul));
+        __m128i i2 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v2, mul));
+        __m128i i3 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v3, mul));
+        __m128i i4 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v4, mul));
+        __m128i i5 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v5, mul));
+        __m128i i6 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v6, mul));
+        __m128i i7 = __lsx_vftintrne_w_s(__lsx_vfmul_s(v7, mul));
+
+        const __m128i s0 = __lsx_vadd_w(__lsx_vadd_w(i0, i1), __lsx_vadd_w(i2, i3));
+        const __m128i s1 = __lsx_vadd_w(__lsx_vadd_w(i4, i5), __lsx_vadd_w(i6, i7));
+        y[i].s = GGML_CPU_FP32_TO_FP16(d * hsum_i32_4(__lsx_vadd_w(s0, s1)));
+
+        __m128i ni0 = lsx_packs_w(i0, i1);
+        __m128i ni2 = lsx_packs_w(i2, i3);
+        __m128i ni4 = lsx_packs_w(i4, i5);
+        __m128i ni6 = lsx_packs_w(i6, i7);
+        ni0 = lsx_packs_h(ni0, ni2);
+        ni4 = lsx_packs_h(ni4, ni6);
+
+        __lsx_vst(ni0, (__m128i *)(y[i].qs +  0), 0);
+        __lsx_vst(ni4, (__m128i *)(y[i].qs + 16), 0);
+    }
 #else
     GGML_UNUSED(nb);
     // scalar
@@ -629,6 +793,8 @@ static inline __m256i get_scale_shuffle_k4(int i) {
     };
     return __lasx_xvld((const __m256i*)k_shuffle + i, 0);
 }
+#endif
+#if defined(__loongarch_sx) || defined(__loongarch_asx)
 static inline __m128i get_scale_shuffle(int i) {
     static const uint8_t k_shuffle[128] = {
          0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -821,6 +987,35 @@ void ggml_vec_dot_q4_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     sumf = hsum_float_8(acc) + summs;
 
     *s = sumf;
+#elif defined(__loongarch_sx)
+    __m128 acc = (__m128)__lsx_vldi(0);
+    const __m128i m_0f = __lsx_vreplgr2vr_b(0x0f);
+    float summs = 0;
+
+    for (; ib < nb; ++ib) {
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[ib].d);
+        const float d1 = GGML_CPU_FP16_TO_FP32(y[ib].d);
+
+        summs += GGML_CPU_FP16_TO_FP32(x[ib].m) * GGML_CPU_FP16_TO_FP32(y[ib].s);
+
+        const __m128 d0d1 = __lsx_vreplfr2vr_s(d0 * d1);
+
+        const __m128i qx_raw = __lsx_vld((const __m128i *)x[ib].qs, 0);
+        const __m128i qx0 = __lsx_vand_v(qx_raw, m_0f);
+        const __m128i qx1 = __lsx_vsrli_b(qx_raw, 4);
+
+        const __m128i qy0 = __lsx_vld((const __m128i *)y[ib].qs, 0);
+        const __m128i qy1 = __lsx_vld((const __m128i *)(y[ib].qs + 16), 0);
+
+        const __m128i dot = __lsx_vadd_h(lsx_maddubs_h(qx0, qy0), lsx_maddubs_h(qx1, qy1));
+        const __m128 xy = lsx_sum_i16_pairs_float(dot);
+
+        acc = __lsx_vfmadd_s(d0d1, xy, acc);
+    }
+
+    sumf = hsum_float_4(acc) + summs;
+
+    *s = sumf;
 #else
     UNUSED(nb);
     UNUSED(x);
@@ -872,6 +1067,36 @@ void ggml_vec_dot_q5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 
     sumf = hsum_float_8(acc);
+
+    *s = sumf;
+#elif defined(__loongarch_sx)
+    __m128 acc = (__m128)__lsx_vldi(0);
+    const __m128i m_0f = __lsx_vreplgr2vr_b(0x0f);
+    const __m128i m_f0 = __lsx_vreplgr2vr_b((char)0xf0);
+
+    for (; ib < nb; ++ib) {
+        const __m128 d = __lsx_vreplfr2vr_s(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
+
+        const __m128i q5_raw = __lsx_vld((const __m128i *)x[ib].qs, 0);
+        const __m128i q5l0 = __lsx_vand_v(q5_raw, m_0f);
+        const __m128i q5l1 = __lsx_vsrli_b(q5_raw, 4);
+
+        const __m128i qh0 = __lsx_vandn_v(lsx_bytes_from_bits_16(x[ib].qh + 0), m_f0);
+        const __m128i qh1 = __lsx_vandn_v(lsx_bytes_from_bits_16(x[ib].qh + 2), m_f0);
+
+        const __m128i qx0 = __lsx_vor_v(q5l0, qh0);
+        const __m128i qx1 = __lsx_vor_v(q5l1, qh1);
+
+        const __m128i qy0 = __lsx_vld((const __m128i *)y[ib].qs, 0);
+        const __m128i qy1 = __lsx_vld((const __m128i *)(y[ib].qs + 16), 0);
+
+        const __m128i dot = __lsx_vadd_h(lsx_madd_h_b(qx0, qy0), lsx_madd_h_b(qx1, qy1));
+        const __m128 q = lsx_sum_i16_pairs_float(dot);
+
+        acc = __lsx_vfmadd_s(d, q, acc);
+    }
+
+    sumf = hsum_float_4(acc);
 
     *s = sumf;
 #else
@@ -928,6 +1153,40 @@ void ggml_vec_dot_q5_1_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 
     sumf = hsum_float_8(acc) + summs;
+
+    *s = sumf;
+#elif defined(__loongarch_sx)
+    __m128 acc = (__m128)__lsx_vldi(0);
+    const __m128i m_0f = __lsx_vreplgr2vr_b(0x0f);
+    const __m128i m_10 = __lsx_vreplgr2vr_b(0x10);
+    float summs = 0.0f;
+
+    for (; ib < nb; ++ib) {
+        const __m128 dx = __lsx_vreplfr2vr_s(GGML_CPU_FP16_TO_FP32(x[ib].d));
+
+        summs += GGML_CPU_FP16_TO_FP32(x[ib].m) * GGML_CPU_FP16_TO_FP32(y[ib].s);
+
+        const __m128i q5_raw = __lsx_vld((const __m128i *)x[ib].qs, 0);
+        const __m128i q5l0 = __lsx_vand_v(q5_raw, m_0f);
+        const __m128i q5l1 = __lsx_vsrli_b(q5_raw, 4);
+
+        const __m128i qh0 = __lsx_vand_v(lsx_bytes_from_bits_16(x[ib].qh + 0), m_10);
+        const __m128i qh1 = __lsx_vand_v(lsx_bytes_from_bits_16(x[ib].qh + 2), m_10);
+
+        const __m128i qx0 = __lsx_vor_v(q5l0, qh0);
+        const __m128i qx1 = __lsx_vor_v(q5l1, qh1);
+
+        const __m128 dy = __lsx_vreplfr2vr_s(GGML_CPU_FP16_TO_FP32(y[ib].d));
+        const __m128i qy0 = __lsx_vld((const __m128i *)y[ib].qs, 0);
+        const __m128i qy1 = __lsx_vld((const __m128i *)(y[ib].qs + 16), 0);
+
+        const __m128i dot = __lsx_vadd_h(lsx_maddubs_h(qx0, qy0), lsx_maddubs_h(qx1, qy1));
+        const __m128 q = lsx_sum_i16_pairs_float(dot);
+
+        acc = __lsx_vfmadd_s(q, __lsx_vfmul_s(dx, dy), acc);
+    }
+
+    sumf = hsum_float_4(acc) + summs;
 
     *s = sumf;
 #else
@@ -1088,6 +1347,62 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     *s = hsum_float_8(acc);
 
+#elif defined(__loongarch_sx)
+    __m128 acc = (__m128)__lsx_vldi(0);
+    const __m128i m_3 = __lsx_vreplgr2vr_b(3);
+    const __m128i m_0f = __lsx_vreplgr2vr_b(0x0f);
+
+    for (int i = 0; i < nb; ++i) {
+        const float d    =  y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
+
+        const uint8_t * GGML_RESTRICT q2 = x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        const __m128i mins_and_scales128 = __lsx_vld((const __m128i *)x[i].scales, 0);
+        const __m128i mins_u8 = __lsx_vsrli_b(mins_and_scales128, 4);
+        const __m128i mins0 = __lsx_vsllwil_hu_bu(mins_u8, 0);
+        const __m128i mins1 = __lsx_vexth_hu_bu(mins_u8);
+        const __m128i bsums0 = __lsx_vld((const __m128i *)y[i].bsums, 0);
+        const __m128i bsums1 = __lsx_vld((const __m128i *)(y[i].bsums + 8), 0);
+        const __m128i prod = __lsx_vadd_w(lsx_madd_h(mins0, bsums0), lsx_madd_h(mins1, bsums1));
+
+        acc = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(dmin), __lsx_vffint_s_w(prod), acc);
+
+        uint8_t sc16[16];
+        __lsx_vst(__lsx_vand_v(mins_and_scales128, m_0f), (__m128i *)sc16, 0);
+
+        __m128i sumi = __lsx_vldi(0);
+
+        for (int j = 0; j < QK_K / 128; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                const __m128i q2bits = __lsx_vld((const __m128i *)(q2 + 16 * half), 0);
+                const __m128i q2_0 = __lsx_vand_v(q2bits, m_3);
+                const __m128i q2_1 = __lsx_vand_v(__lsx_vsrli_b(q2bits, 2), m_3);
+                const __m128i q2_2 = __lsx_vand_v(__lsx_vsrli_b(q2bits, 4), m_3);
+                const __m128i q2_3 = __lsx_vsrli_b(q2bits, 6);
+
+                const __m128i q8_0 = __lsx_vld((const __m128i *)(q8 + 16 * half + 0), 0);
+                const __m128i q8_1 = __lsx_vld((const __m128i *)(q8 + 16 * half + 32), 0);
+                const __m128i q8_2 = __lsx_vld((const __m128i *)(q8 + 16 * half + 64), 0);
+                const __m128i q8_3 = __lsx_vld((const __m128i *)(q8 + 16 * half + 96), 0);
+
+                __m128i p0 = lsx_madd_h(__lsx_vreplgr2vr_h(sc16[8 * j + 0 + half]), lsx_madd_h_b(q2_0, q8_0));
+                __m128i p1 = lsx_madd_h(__lsx_vreplgr2vr_h(sc16[8 * j + 2 + half]), lsx_madd_h_b(q2_1, q8_1));
+                __m128i p2 = lsx_madd_h(__lsx_vreplgr2vr_h(sc16[8 * j + 4 + half]), lsx_madd_h_b(q2_2, q8_2));
+                __m128i p3 = lsx_madd_h(__lsx_vreplgr2vr_h(sc16[8 * j + 6 + half]), lsx_madd_h_b(q2_3, q8_3));
+
+                sumi = __lsx_vadd_w(sumi, __lsx_vadd_w(__lsx_vadd_w(p0, p1), __lsx_vadd_w(p2, p3)));
+            }
+            q2 += 32;
+            q8 += 128;
+        }
+
+        acc = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(sumi), acc);
+    }
+
+    *s = hsum_float_4(acc);
+
 #else
     UNUSED(x);
     UNUSED(y);
@@ -1189,6 +1504,74 @@ void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     *s = hsum_float_8(acc);
 
+#elif defined(__loongarch_sx)
+    const __m128i m32 = __lsx_vreplgr2vr_b(32);
+    const __m128i m_3 = __lsx_vreplgr2vr_b(3);
+    __m128 acc = (__m128)__lsx_vldi(0);
+    uint32_t aux[3];
+
+    for (int i = 0; i < nb; ++i) {
+        const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+        const uint8_t * GGML_RESTRICT q3 = x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        memcpy(aux, x[i].scales, 12);
+        __m128i scales128 = lsx_set_w(
+                ((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4),
+                ((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4),
+                (aux[1] & kmask2) | (((aux[2] >> 2) & kmask1) << 4),
+                (aux[0] & kmask2) | (((aux[2] >> 0) & kmask1) << 4));
+        scales128 = __lsx_vsub_b(scales128, m32);
+
+        int8_t sc16[16];
+        __lsx_vst(scales128, (__m128i *)sc16, 0);
+
+        const __m128i hbits_arr[2] = {
+            __lsx_vld((const __m128i *)x[i].hmask, 0),
+            __lsx_vld((const __m128i *)(x[i].hmask + 16), 0),
+        };
+
+        __m128i sumi = __lsx_vldi(0);
+
+        for (int j = 0; j < QK_K / 128; ++j) {
+            for (int half = 0; half < 2; ++half) {
+                const __m128i q3bits = __lsx_vld((const __m128i *)(q3 + 16 * half), 0);
+                const __m128i hbits = hbits_arr[half];
+
+                const __m128i q3l_0 = __lsx_vand_v(q3bits, m_3);
+                const __m128i q3l_1 = __lsx_vand_v(__lsx_vsrli_b(q3bits, 2), m_3);
+                const __m128i q3l_2 = __lsx_vand_v(__lsx_vsrli_b(q3bits, 4), m_3);
+                const __m128i q3l_3 = __lsx_vsrli_b(q3bits, 6);
+                const __m128i q3h_0 = __lsx_vslli_b(__lsx_vseqi_b(lsx_vandi_b_bit(hbits, 4 * j + 0), 0), 2);
+                const __m128i q3h_1 = __lsx_vslli_b(__lsx_vseqi_b(lsx_vandi_b_bit(hbits, 4 * j + 1), 0), 2);
+                const __m128i q3h_2 = __lsx_vslli_b(__lsx_vseqi_b(lsx_vandi_b_bit(hbits, 4 * j + 2), 0), 2);
+                const __m128i q3h_3 = __lsx_vslli_b(__lsx_vseqi_b(lsx_vandi_b_bit(hbits, 4 * j + 3), 0), 2);
+                const __m128i q3_0 = __lsx_vor_v(q3h_0, q3l_0);
+                const __m128i q3_1 = __lsx_vor_v(q3h_1, q3l_1);
+                const __m128i q3_2 = __lsx_vor_v(q3h_2, q3l_2);
+                const __m128i q3_3 = __lsx_vor_v(q3h_3, q3l_3);
+
+                const __m128i q8_0 = __lsx_vld((const __m128i *)(q8 + 16 * half + 0), 0);
+                const __m128i q8_1 = __lsx_vld((const __m128i *)(q8 + 16 * half + 32), 0);
+                const __m128i q8_2 = __lsx_vld((const __m128i *)(q8 + 16 * half + 64), 0);
+                const __m128i q8_3 = __lsx_vld((const __m128i *)(q8 + 16 * half + 96), 0);
+
+                __m128i p16_0 = lsx_madd_h(__lsx_vreplgr2vr_h((int)sc16[8 * j + 0 + half]), lsx_madd_h_b(q8_0, q3_0));
+                __m128i p16_1 = lsx_madd_h(__lsx_vreplgr2vr_h((int)sc16[8 * j + 2 + half]), lsx_madd_h_b(q8_1, q3_1));
+                __m128i p16_2 = lsx_madd_h(__lsx_vreplgr2vr_h((int)sc16[8 * j + 4 + half]), lsx_madd_h_b(q8_2, q3_2));
+                __m128i p16_3 = lsx_madd_h(__lsx_vreplgr2vr_h((int)sc16[8 * j + 6 + half]), lsx_madd_h_b(q8_3, q3_3));
+
+                sumi = __lsx_vadd_w(sumi, __lsx_vadd_w(__lsx_vadd_w(p16_0, p16_1), __lsx_vadd_w(p16_2, p16_3)));
+            }
+            q3 += 32;
+            q8 += 128;
+        }
+
+        acc = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(sumi), acc);
+    }
+
+    *s = hsum_float_4(acc);
+
 #else
     UNUSED(kmask1);
     UNUSED(kmask2);
@@ -1283,6 +1666,69 @@ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
 
     *s = hsum_float_8(acc) + ((v4f32)acc_m)[0];
+
+#elif defined(__loongarch_sx)
+    const __m128i m_0f = __lsx_vreplgr2vr_b(0x0f);
+    __m128 acc   = (__m128)__lsx_vldi(0);
+    __m128 acc_m = (__m128)__lsx_vldi(0);
+
+    for (int i = 0; i < nb; ++i) {
+        const float d    =  y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
+
+        memcpy(utmp, x[i].scales, 12);
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = utmp[1] & kmask1;
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= kmask1;
+
+        const uint8_t * GGML_RESTRICT q4 = x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        const __m128i mins_and_scales = lsx_set_w(utmp[3], utmp[2], utmp[1], utmp[0]);
+        const __m128i mins128         = __lsx_vexth_h_b(mins_and_scales);
+
+        const __m128i bsums0 = __lsx_vld((const __m128i *)y[i].bsums, 0);
+        const __m128i bsums1 = __lsx_vld((const __m128i *)(y[i].bsums + 8), 0);
+        const __m128i q8s    = lsx_hadd_h(bsums0, bsums1);
+        const __m128i prod   = lsx_madd_h(mins128, q8s);
+        acc_m = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(dmin), __lsx_vffint_s_w(prod), acc_m);
+
+        const uint8_t * sc8 = (const uint8_t *)&utmp[0];
+        __m128i sumi = __lsx_vldi(0);
+
+        for (int j = 0; j < QK_K / 64; ++j) {
+            const __m128i scale_l = __lsx_vreplgr2vr_h((int)sc8[2 * j + 0]);
+            const __m128i scale_h = __lsx_vreplgr2vr_h((int)sc8[2 * j + 1]);
+
+            const __m128i q4bits0 = __lsx_vld((const __m128i *)q4, 0);
+            const __m128i q4bits1 = __lsx_vld((const __m128i *)(q4 + 16), 0);
+            q4 += 32;
+
+            const __m128i q4l0 = __lsx_vand_v(q4bits0, m_0f);
+            const __m128i q4l1 = __lsx_vand_v(q4bits1, m_0f);
+            const __m128i q4h0 = __lsx_vsrli_b(q4bits0, 4);
+            const __m128i q4h1 = __lsx_vsrli_b(q4bits1, 4);
+
+            const __m128i q8l0 = __lsx_vld((const __m128i *)q8, 0);
+            const __m128i q8l1 = __lsx_vld((const __m128i *)(q8 + 16), 0);
+            const __m128i q8h0 = __lsx_vld((const __m128i *)(q8 + 32), 0);
+            const __m128i q8h1 = __lsx_vld((const __m128i *)(q8 + 48), 0);
+            q8 += 64;
+
+            const __m128i p16l = __lsx_vadd_h(lsx_maddubs_h(q4l0, q8l0), lsx_maddubs_h(q4l1, q8l1));
+            const __m128i p16h = __lsx_vadd_h(lsx_maddubs_h(q4h0, q8h0), lsx_maddubs_h(q4h1, q8h1));
+
+            const __m128i s32l = lsx_madd_h(scale_l, p16l);
+            const __m128i s32h = lsx_madd_h(scale_h, p16h);
+            sumi = __lsx_vadd_w(sumi, __lsx_vadd_w(s32l, s32h));
+        }
+
+        acc = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(sumi), acc);
+    }
+
+    *s = hsum_float_4x4(acc, acc_m, (__m128)__lsx_vldi(0), (__m128)__lsx_vldi(0));
 
 #else
     UNUSED(x);
@@ -1386,6 +1832,80 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
     acc_m = __lsx_vfadd_s(acc_m, (__m128)__lsx_vbsrl_v(acc_m, 4));
 
     *s = hsum_float_8(acc) + ((v4f32)acc_m)[0];
+
+#elif defined(__loongarch_sx)
+    const __m128i m_0f = __lsx_vreplgr2vr_b(0x0f);
+    __m128 acc   = (__m128)__lsx_vldi(0);
+    __m128 acc_m = (__m128)__lsx_vldi(0);
+
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t * GGML_RESTRICT q5 = x[i].qs;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+
+        const float d    =  y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+        const float dmin = -y[i].d * GGML_CPU_FP16_TO_FP32(x[i].dmin);
+
+        memcpy(utmp, x[i].scales, 12);
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = utmp[1] & kmask1;
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= kmask1;
+
+        const __m128i mins_and_scales = lsx_set_w(utmp[3], utmp[2], utmp[1], utmp[0]);
+        const __m128i mins128         = __lsx_vexth_h_b(mins_and_scales);
+
+        const __m128i bsums0 = __lsx_vld((const __m128i *)y[i].bsums, 0);
+        const __m128i bsums1 = __lsx_vld((const __m128i *)(y[i].bsums + 8), 0);
+        const __m128i q8s    = lsx_hadd_h(bsums0, bsums1);
+        const __m128i prod   = lsx_madd_h(mins128, q8s);
+        acc_m = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(dmin), __lsx_vffint_s_w(prod), acc_m);
+
+        const uint8_t * sc8 = (const uint8_t *)&utmp[0];
+        const __m128i hbits0 = __lsx_vld((const __m128i *)x[i].qh, 0);
+        const __m128i hbits1 = __lsx_vld((const __m128i *)(x[i].qh + 16), 0);
+
+        __m128i sumi = __lsx_vldi(0);
+
+        for (int j = 0; j < QK_K / 64; ++j) {
+            const __m128i scale_0 = __lsx_vreplgr2vr_h((int)sc8[2 * j + 0]);
+            const __m128i scale_1 = __lsx_vreplgr2vr_h((int)sc8[2 * j + 1]);
+
+            const __m128i q5bits0 = __lsx_vld((const __m128i *)q5, 0);
+            const __m128i q5bits1 = __lsx_vld((const __m128i *)(q5 + 16), 0);
+            q5 += 32;
+
+            const __m128i q5l_00 = __lsx_vand_v(q5bits0, m_0f);
+            const __m128i q5l_01 = __lsx_vand_v(q5bits1, m_0f);
+            const __m128i q5l_10 = __lsx_vsrli_b(q5bits0, 4);
+            const __m128i q5l_11 = __lsx_vsrli_b(q5bits1, 4);
+
+            const __m128i q5h_00 = __lsx_vnori_b(__lsx_vseqi_b(lsx_vandi_b_bit(hbits0, 2 * j + 0), 0), 0xef);
+            const __m128i q5h_01 = __lsx_vnori_b(__lsx_vseqi_b(lsx_vandi_b_bit(hbits1, 2 * j + 0), 0), 0xef);
+            const __m128i q5h_10 = __lsx_vnori_b(__lsx_vseqi_b(lsx_vandi_b_bit(hbits0, 2 * j + 1), 0), 0xef);
+            const __m128i q5h_11 = __lsx_vnori_b(__lsx_vseqi_b(lsx_vandi_b_bit(hbits1, 2 * j + 1), 0), 0xef);
+
+            const __m128i q5_00 = __lsx_vor_v(q5l_00, q5h_00);
+            const __m128i q5_01 = __lsx_vor_v(q5l_01, q5h_01);
+            const __m128i q5_10 = __lsx_vor_v(q5l_10, q5h_10);
+            const __m128i q5_11 = __lsx_vor_v(q5l_11, q5h_11);
+
+            const __m128i q8_00 = __lsx_vld((const __m128i *)q8, 0);
+            const __m128i q8_01 = __lsx_vld((const __m128i *)(q8 + 16), 0);
+            const __m128i q8_10 = __lsx_vld((const __m128i *)(q8 + 32), 0);
+            const __m128i q8_11 = __lsx_vld((const __m128i *)(q8 + 48), 0);
+            q8 += 64;
+
+            const __m128i p16_0 = __lsx_vadd_h(lsx_madd_h_b(q5_00, q8_00), lsx_madd_h_b(q5_01, q8_01));
+            const __m128i p16_1 = __lsx_vadd_h(lsx_madd_h_b(q5_10, q8_10), lsx_madd_h_b(q5_11, q8_11));
+
+            sumi = __lsx_vadd_w(sumi, __lsx_vadd_w(lsx_madd_h(scale_0, p16_0), lsx_madd_h(scale_1, p16_1)));
+        }
+
+        acc = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(sumi), acc);
+    }
+
+    *s = hsum_float_4x4(acc, acc_m, (__m128)__lsx_vldi(0), (__m128)__lsx_vldi(0));
 
 #else
     UNUSED(x);
@@ -1573,7 +2093,7 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
-#if defined(__loongarch_asx)
+#if defined(__loongarch_sx) || defined(__loongarch_asx)
 static const int8_t keven_signs_q2xs[1024] = {
      1,  1,  1,  1,  1,  1,  1,  1, -1,  1,  1,  1,  1,  1,  1, -1,  1, -1,  1,  1,  1,  1,  1, -1, -1, -1,  1,  1,  1,  1,  1,  1,
      1,  1, -1,  1,  1,  1,  1, -1, -1,  1, -1,  1,  1,  1,  1,  1,  1, -1, -1,  1,  1,  1,  1,  1, -1, -1, -1,  1,  1,  1,  1, -1,
@@ -1664,6 +2184,42 @@ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
     }
 
     *s = 0.125f * hsum_float_8(accumf);
+
+#elif defined(__loongarch_sx)
+    const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
+    uint32_t aux32[2];
+    const uint8_t * aux8 = (const uint8_t *)aux32;
+
+    __m128 accumf = (__m128)__lsx_vldi(0);
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint16_t * GGML_RESTRICT q2 = x[i].qs;
+        const int8_t   * GGML_RESTRICT q8 = y[i].qs;
+        __m128i sumi = __lsx_vldi(0);
+
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const __m128i q8_l = __lsx_vld((const __m128i *)q8, 0);
+            const __m128i q8_h = __lsx_vld((const __m128i *)(q8 + 16), 0);
+            q8 += 32;
+            memcpy(aux32, q2, 2 * sizeof(uint32_t));
+            q2 += 4;
+
+            const __m128i q2_l = (__m128i)(v2u64){iq2xxs_grid[aux8[0]], iq2xxs_grid[aux8[1]]};
+            const __m128i q2_h = (__m128i)(v2u64){iq2xxs_grid[aux8[2]], iq2xxs_grid[aux8[3]]};
+            const __m128i s2_l = (__m128i)(v2u64){signs64[(aux32[1] >> 0) & 127], signs64[(aux32[1] >> 7) & 127]};
+            const __m128i s2_h = (__m128i)(v2u64){signs64[(aux32[1] >> 14) & 127], signs64[(aux32[1] >> 21) & 127]};
+
+            const __m128i dot_l = lsx_maddubs_h(q2_l, __lsx_vsigncov_b(s2_l, q8_l));
+            const __m128i dot_h = lsx_maddubs_h(q2_h, __lsx_vsigncov_b(s2_h, q8_h));
+            const __m128i ls_v  = __lsx_vreplgr2vr_h((int)(2 * (aux32[1] >> 28) + 1));
+
+            sumi = __lsx_vadd_w(sumi, __lsx_vadd_w(lsx_madd_h(dot_l, ls_v), lsx_madd_h(dot_h, ls_v)));
+        }
+
+        accumf = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(sumi), accumf);
+    }
+
+    *s = 0.125f * hsum_float_4(accumf);
 
 #else
     UNUSED(x);
@@ -1804,6 +2360,98 @@ void ggml_vec_dot_iq2_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
     *s = 0.125f * hsum_float_8(accumf);
 
+#elif defined(__loongarch_sx)
+    const __m128i mone = __lsx_vreplgr2vr_b(1);
+    static const uint8_t block_sign_shuffle_mask[4][16] = {
+        {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02},
+        {0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06},
+        {0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a, 0x0a},
+        {0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0c, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e, 0x0e},
+    };
+    static const uint8_t bit_selector_mask_bytes[16] = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+    };
+    static const uint8_t k_bit_helper[16] = {
+        0x00, 0x80, 0x80, 0x00, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x00, 0x80, 0x80, 0x00,
+    };
+
+    const __m128i bit_selector_mask = __lsx_vld((const __m128i *)bit_selector_mask_bytes, 0);
+    const __m128i shuf0 = __lsx_vld((const __m128i *)block_sign_shuffle_mask[0], 0);
+    const __m128i shuf1 = __lsx_vld((const __m128i *)block_sign_shuffle_mask[1], 0);
+    const __m128i shuf2 = __lsx_vld((const __m128i *)block_sign_shuffle_mask[2], 0);
+    const __m128i shuf3 = __lsx_vld((const __m128i *)block_sign_shuffle_mask[3], 0);
+    const __m128i bit_helper = __lsx_vld((const __m128i *)k_bit_helper, 0);
+    const __m128i m511 = __lsx_vreplgr2vr_h(511);
+    const __m128i m4 = __lsx_vreplgr2vr_b(0xf);
+    const __m128i m1 = __lsx_vreplgr2vr_b(1);
+
+    uint64_t aux64;
+    uint16_t gindex[8];
+    uint8_t sc16[16];
+
+    __m128 accumf = (__m128)__lsx_vldi(0);
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint16_t * GGML_RESTRICT q2 = x[i].qs;
+        const int8_t   * GGML_RESTRICT q8 = y[i].qs;
+
+        memcpy(&aux64, x[i].scales, 8);
+        __m128i stmp = __lsx_vreplgr2vr_d(aux64);
+        stmp = __lsx_vilvl_b(__lsx_vand_v(__lsx_vsrli_h(stmp, 4), m4), __lsx_vand_v(stmp, m4));
+        const __m128i scales = __lsx_vadd_b(__lsx_vslli_h(stmp, 1), m1);
+        __lsx_vst(scales, (__m128i *)sc16, 0);
+
+        __m128i sumi1 = __lsx_vldi(0);
+        __m128i sumi2 = __lsx_vldi(0);
+        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+            const __m128i q2_data = __lsx_vld((const __m128i *)q2, 0);
+            q2 += 8;
+            __lsx_vst(__lsx_vand_v(q2_data, m511), (__m128i *)gindex, 0);
+
+            const __m128i partial_sign_bits = __lsx_vsrli_h(q2_data, 9);
+            const __m128i partial_sign_bits_upper = __lsx_vsrli_h(q2_data, 13);
+            const __m128i odd_bits = lsx_shuffle_b(bit_helper, __lsx_vxor_v(partial_sign_bits, partial_sign_bits_upper));
+            const __m128i full_sign_bits = __lsx_vor_v(partial_sign_bits, odd_bits);
+
+            const __m128i q8_0l = __lsx_vld((const __m128i *)(q8 +  0), 0);
+            const __m128i q8_0h = __lsx_vld((const __m128i *)(q8 + 16), 0);
+            const __m128i q8_1l = __lsx_vld((const __m128i *)(q8 + 32), 0);
+            const __m128i q8_1h = __lsx_vld((const __m128i *)(q8 + 48), 0);
+            q8 += 64;
+
+            const __m128i q2_0l = (__m128i)(v2u64){iq2xs_grid[gindex[0]], iq2xs_grid[gindex[1]]};
+            const __m128i q2_0h = (__m128i)(v2u64){iq2xs_grid[gindex[2]], iq2xs_grid[gindex[3]]};
+            const __m128i q2_1l = (__m128i)(v2u64){iq2xs_grid[gindex[4]], iq2xs_grid[gindex[5]]};
+            const __m128i q2_1h = (__m128i)(v2u64){iq2xs_grid[gindex[6]], iq2xs_grid[gindex[7]]};
+
+            __m128i signs;
+            signs = __lsx_vshuf_b(full_sign_bits, full_sign_bits, shuf0);
+            signs = __lsx_vseq_b(__lsx_vand_v(signs, bit_selector_mask), bit_selector_mask);
+            const __m128i dot0l = lsx_maddubs_h(q2_0l, __lsx_vsigncov_b(__lsx_vor_v(signs, mone), q8_0l));
+
+            signs = __lsx_vshuf_b(full_sign_bits, full_sign_bits, shuf1);
+            signs = __lsx_vseq_b(__lsx_vand_v(signs, bit_selector_mask), bit_selector_mask);
+            const __m128i dot0h = lsx_maddubs_h(q2_0h, __lsx_vsigncov_b(__lsx_vor_v(signs, mone), q8_0h));
+
+            signs = __lsx_vshuf_b(full_sign_bits, full_sign_bits, shuf2);
+            signs = __lsx_vseq_b(__lsx_vand_v(signs, bit_selector_mask), bit_selector_mask);
+            const __m128i dot1l = lsx_maddubs_h(q2_1l, __lsx_vsigncov_b(__lsx_vor_v(signs, mone), q8_1l));
+
+            signs = __lsx_vshuf_b(full_sign_bits, full_sign_bits, shuf3);
+            signs = __lsx_vseq_b(__lsx_vand_v(signs, bit_selector_mask), bit_selector_mask);
+            const __m128i dot1h = lsx_maddubs_h(q2_1h, __lsx_vsigncov_b(__lsx_vor_v(signs, mone), q8_1h));
+
+            sumi1 = __lsx_vadd_w(sumi1, lsx_madd_h(dot0l, __lsx_vreplgr2vr_h((int)sc16[2 * (ib32 + 0) + 0])));
+            sumi1 = __lsx_vadd_w(sumi1, lsx_madd_h(dot0h, __lsx_vreplgr2vr_h((int)sc16[2 * (ib32 + 0) + 1])));
+            sumi2 = __lsx_vadd_w(sumi2, lsx_madd_h(dot1l, __lsx_vreplgr2vr_h((int)sc16[2 * (ib32 + 1) + 0])));
+            sumi2 = __lsx_vadd_w(sumi2, lsx_madd_h(dot1h, __lsx_vreplgr2vr_h((int)sc16[2 * (ib32 + 1) + 1])));
+        }
+
+        accumf = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(__lsx_vadd_w(sumi1, sumi2)), accumf);
+    }
+
+    *s = 0.125f * hsum_float_4(accumf);
+
 #else
     UNUSED(x);
     UNUSED(y);
@@ -1899,6 +2547,72 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     *s = 0.125f * hsum_float_8(accumf);
 
+#elif defined(__loongarch_sx)
+    static const uint8_t k_mask1[16] = {
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    };
+    static const uint8_t k_mask2[16] = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+    };
+
+    const __m128i m4 = __lsx_vreplgr2vr_b(0xf);
+    const __m128i m1 = __lsx_vreplgr2vr_b(1);
+    const __m128i mask1 = __lsx_vld((const __m128i *)k_mask1, 0);
+    const __m128i mask2 = __lsx_vld((const __m128i *)k_mask2, 0);
+    uint64_t aux64;
+    uint8_t sc16[16];
+
+    __m128 accumf = (__m128)__lsx_vldi(0);
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint8_t  * GGML_RESTRICT qs = x[i].qs;
+        const uint8_t  * GGML_RESTRICT qh = x[i].qh;
+        const uint16_t * GGML_RESTRICT signs = (const uint16_t *)(x[i].qs + QK_K / 8);
+        const int8_t   * GGML_RESTRICT q8 = y[i].qs;
+
+        memcpy(&aux64, x[i].scales, 8);
+        const __m128i tmp1 = (__m128i)(v2i64){(int64_t)aux64, (int64_t)(aux64 >> 4)};
+        const __m128i scales8 = __lsx_vadd_b(__lsx_vslli_h(__lsx_vand_v(tmp1, m4), 1), m1);
+        __lsx_vst(scales8, (__m128i *)sc16, 0);
+
+        __m128i sumi = __lsx_vldi(0);
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const __m128i q8_l = __lsx_vld((const __m128i *)q8, 0);
+            const __m128i q8_h = __lsx_vld((const __m128i *)(q8 + 16), 0);
+            q8 += 32;
+
+            const uint8_t qhi = qh[ib32];
+            const __m128i q2_l = (__m128i)(v2u64){
+                iq2s_grid[qs[0] | ((qhi << 8) & 0x300)],
+                iq2s_grid[qs[1] | ((qhi << 6) & 0x300)],
+            };
+            const __m128i q2_h = (__m128i)(v2u64){
+                iq2s_grid[qs[2] | ((qhi << 4) & 0x300)],
+                iq2s_grid[qs[3] | ((qhi << 2) & 0x300)],
+            };
+            qs += 4;
+
+            __m128i aux128 = __lsx_vand_v(__lsx_vshuf_b(__lsx_vldi(0), __lsx_vreplgr2vr_h((int)signs[0]), mask1), mask2);
+            const __m128i s2_l = __lsx_vseq_b(aux128, mask2);
+            const __m128i q8s_l = __lsx_vsub_b(__lsx_vxor_v(s2_l, q8_l), s2_l);
+
+            aux128 = __lsx_vand_v(__lsx_vshuf_b(__lsx_vldi(0), __lsx_vreplgr2vr_h((int)signs[1]), mask1), mask2);
+            const __m128i s2_h = __lsx_vseq_b(aux128, mask2);
+            const __m128i q8s_h = __lsx_vsub_b(__lsx_vxor_v(s2_h, q8_h), s2_h);
+            signs += 2;
+
+            const __m128i dot_l = lsx_maddubs_h(q2_l, q8s_l);
+            const __m128i dot_h = lsx_maddubs_h(q2_h, q8s_h);
+
+            sumi = __lsx_vadd_w(sumi, lsx_madd_h(dot_l, __lsx_vreplgr2vr_h((int)sc16[ib32])));
+            sumi = __lsx_vadd_w(sumi, lsx_madd_h(dot_h, __lsx_vreplgr2vr_h((int)sc16[8 + ib32])));
+        }
+
+        accumf = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(sumi), accumf);
+    }
+
+    *s = 0.125f * hsum_float_4(accumf);
+
 #else
     UNUSED(x);
     UNUSED(y);
@@ -1966,6 +2680,48 @@ void ggml_vec_dot_iq3_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const 
     }
 
     *s = 0.25f * hsum_float_8(accumf);
+
+#elif defined(__loongarch_sx)
+    const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
+    uint32_t aux32;
+
+    __m128 accumf = (__m128)__lsx_vldi(0);
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint8_t * GGML_RESTRICT q3 = x[i].qs;
+        const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K / 4;
+        const int8_t  * GGML_RESTRICT q8 = y[i].qs;
+        __m128i sumi = __lsx_vldi(0);
+
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const __m128i q8_l = __lsx_vld((const __m128i *)q8, 0);
+            const __m128i q8_h = __lsx_vld((const __m128i *)(q8 + 16), 0);
+            q8 += 32;
+
+            const __m128i q2_l = (__m128i)(v4u32){
+                iq3xxs_grid[q3[0]], iq3xxs_grid[q3[1]], iq3xxs_grid[q3[2]], iq3xxs_grid[q3[3]],
+            };
+            const __m128i q2_h = (__m128i)(v4u32){
+                iq3xxs_grid[q3[4]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[7]],
+            };
+            q3 += 8;
+            memcpy(&aux32, gas, 4);
+            gas += 4;
+
+            const __m128i s2_l = (__m128i)(v2u64){signs64[(aux32 >> 0) & 127], signs64[(aux32 >> 7) & 127]};
+            const __m128i s2_h = (__m128i)(v2u64){signs64[(aux32 >> 14) & 127], signs64[(aux32 >> 21) & 127]};
+
+            const __m128i dot_l = lsx_maddubs_h(q2_l, __lsx_vsigncov_b(s2_l, q8_l));
+            const __m128i dot_h = lsx_maddubs_h(q2_h, __lsx_vsigncov_b(s2_h, q8_h));
+            const __m128i ls_v  = __lsx_vreplgr2vr_h((int)(2 * (aux32 >> 28) + 1));
+
+            sumi = __lsx_vadd_w(sumi, __lsx_vadd_w(lsx_madd_h(dot_l, ls_v), lsx_madd_h(dot_h, ls_v)));
+        }
+
+        accumf = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(sumi), accumf);
+    }
+
+    *s = 0.25f * hsum_float_4(accumf);
 
 #else
     UNUSED(x);
@@ -2070,6 +2826,68 @@ void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     *s = hsum_float_8(accumf);
 
+#elif defined(__loongarch_sx)
+    static const uint8_t k_mask1[16] = {
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    };
+    static const uint8_t k_mask2[16] = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+    };
+
+    const __m128i mask1 = __lsx_vld((const __m128i *)k_mask1, 0);
+    const __m128i mask2 = __lsx_vld((const __m128i *)k_mask2, 0);
+
+    __m128 accumf = (__m128)__lsx_vldi(0);
+    for (int i = 0; i < nb; ++i) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
+        const uint8_t  * GGML_RESTRICT qs = x[i].qs;
+        const uint8_t  * GGML_RESTRICT qh = x[i].qh;
+        const uint16_t * GGML_RESTRICT signs = (const uint16_t *)x[i].signs;
+        const int8_t   * GGML_RESTRICT q8 = y[i].qs;
+        __m128i sumi = __lsx_vldi(0);
+
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const __m128i q8_l = __lsx_vld((const __m128i *)q8, 0);
+            const __m128i q8_h = __lsx_vld((const __m128i *)(q8 + 16), 0);
+            q8 += 32;
+
+            const uint32_t qhi = qh[ib32];
+            const __m128i q2_l = (__m128i)(v4u32){
+                iq3s_grid[qs[0] | ((qhi << 8) & 0x100)],
+                iq3s_grid[qs[1] | ((qhi << 7) & 0x100)],
+                iq3s_grid[qs[2] | ((qhi << 6) & 0x100)],
+                iq3s_grid[qs[3] | ((qhi << 5) & 0x100)],
+            };
+            const __m128i q2_h = (__m128i)(v4u32){
+                iq3s_grid[qs[4] | ((qhi << 4) & 0x100)],
+                iq3s_grid[qs[5] | ((qhi << 3) & 0x100)],
+                iq3s_grid[qs[6] | ((qhi << 2) & 0x100)],
+                iq3s_grid[qs[7] | ((qhi << 1) & 0x100)],
+            };
+            qs += 8;
+
+            __m128i aux128 = __lsx_vand_v(__lsx_vshuf_b(__lsx_vldi(0), __lsx_vreplgr2vr_h((int)signs[0]), mask1), mask2);
+            const __m128i s2_l = __lsx_vseq_b(aux128, mask2);
+            const __m128i q8s_l = __lsx_vsub_b(__lsx_vxor_v(s2_l, q8_l), s2_l);
+
+            aux128 = __lsx_vand_v(__lsx_vshuf_b(__lsx_vldi(0), __lsx_vreplgr2vr_h((int)signs[1]), mask1), mask2);
+            const __m128i s2_h = __lsx_vseq_b(aux128, mask2);
+            const __m128i q8s_h = __lsx_vsub_b(__lsx_vxor_v(s2_h, q8_h), s2_h);
+            signs += 2;
+
+            const __m128i dot_l = lsx_maddubs_h(q2_l, q8s_l);
+            const __m128i dot_h = lsx_maddubs_h(q2_h, q8s_h);
+            const uint16_t ls = (ib32 & 1) ? (x[i].scales[ib32 >> 1] >> 4) : (x[i].scales[ib32 >> 1] & 0xf);
+            const __m128i ls_v = __lsx_vreplgr2vr_h((int)(2 * ls + 1));
+
+            sumi = __lsx_vadd_w(sumi, __lsx_vadd_w(lsx_madd_h(dot_l, ls_v), lsx_madd_h(dot_h, ls_v)));
+        }
+
+        accumf = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(sumi), accumf);
+    }
+
+    *s = hsum_float_4(accumf);
+
 #else
     UNUSED(x);
     UNUSED(y);
@@ -2154,6 +2972,46 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     *s = hsum_float_8(accum) + IQ1S_DELTA * accum1;
 
+#elif defined(__loongarch_sx)
+    __m128 accum = (__m128)__lsx_vldi(0);
+    float accum1 = 0;
+    for (int i = 0; i < nb; ++i) {
+        const int8_t   * q8 = y[i].qs;
+        const uint8_t  * qs = x[i].qs;
+        const uint16_t * qh = x[i].qh;
+
+        __m128i sumi = __lsx_vldi(0);
+        int sumi1 = 0;
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            const uint16_t qhi = qh[ib];
+            const __m128i q1b_l = (__m128i)(v2u64){
+                iq1s_grid[qs[0] | ((qhi << 8) & 0x700)],
+                iq1s_grid[qs[1] | ((qhi << 5) & 0x700)],
+            };
+            const __m128i q1b_h = (__m128i)(v2u64){
+                iq1s_grid[qs[2] | ((qhi << 2) & 0x700)],
+                iq1s_grid[qs[3] | ((qhi >> 1) & 0x700)],
+            };
+            qs += 4;
+
+            const __m128i q8b_l = __lsx_vld((const __m128i *)q8, 0);
+            const __m128i q8b_h = __lsx_vld((const __m128i *)(q8 + 16), 0);
+            q8 += 32;
+
+            const __m128i dot = __lsx_vadd_h(lsx_madd_h_b(q1b_l, q8b_l), lsx_madd_h_b(q1b_h, q8b_h));
+            const int16_t ls = 2 * ((qhi >> 12) & 7) + 1;
+
+            sumi = __lsx_vadd_w(sumi, lsx_madd_h(dot, __lsx_vreplgr2vr_h(ls)));
+            sumi1 += (y[i].bsums[2 * ib + 0] + y[i].bsums[2 * ib + 1]) * (qhi & 0x8000 ? -1 : 1) * ls;
+        }
+
+        const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+        accum = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(d), __lsx_vffint_s_w(sumi), accum);
+        accum1 += d * sumi1;
+    }
+
+    *s = hsum_float_4(accum) + IQ1S_DELTA * accum1;
+
 #else
     UNUSED(x);
     UNUSED(y);
@@ -2207,6 +3065,27 @@ void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
     }
 
     sumf = hsum_float_8(__lasx_xvfadd_s(accum1, accum2));
+
+#elif defined(__loongarch_sx)
+    const __m128i values128 = __lsx_vld((const __m128i *)kvalues_iq4nl, 0);
+    const __m128i m4b = __lsx_vreplgr2vr_b(0x0f);
+    const __m128i mone = __lsx_vreplgr2vr_h(1);
+
+    __m128 accum = (__m128)__lsx_vldi(0);
+    for (; ib < nb; ++ib) {
+        const __m128i q4bits = __lsx_vld((const __m128i *)x[ib].qs, 0);
+        const __m128i q4b_0 = lsx_shuffle_b(values128, __lsx_vand_v(q4bits, m4b));
+        const __m128i q4b_1 = lsx_shuffle_b(values128, __lsx_vsrli_b(q4bits, 4));
+        const __m128i q8b_0 = __lsx_vld((const __m128i *)y[ib].qs, 0);
+        const __m128i q8b_1 = __lsx_vld((const __m128i *)(y[ib].qs + 16), 0);
+
+        const __m128i p32 = __lsx_vadd_w(lsx_madd_h(lsx_madd_h_b(q4b_0, q8b_0), mone),
+                                         lsx_madd_h(lsx_madd_h_b(q4b_1, q8b_1), mone));
+        accum = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(GGML_CPU_FP16_TO_FP32(y[ib].d) * GGML_CPU_FP16_TO_FP32(x[ib].d)),
+                               __lsx_vffint_s_w(p32), accum);
+    }
+
+    sumf = hsum_float_4(accum);
 
 #endif
     for (; ib < nb; ++ib) {
