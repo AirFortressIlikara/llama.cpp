@@ -773,7 +773,14 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_ACCEL &&
                 ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_CPU;
 
-            if (device_fused != device_layer && !is_cpu_accel) {
+            // CPU can run fused ops directly for layers whose default buffer is host memory
+            // without incurring a cross-device copy (e.g. host-shared UMA backends)
+            const ggml_backend_buffer_type_t buft_layer = device_layer ? ggml_backend_dev_buffer_type(device_layer) : nullptr;
+            const bool is_host_shared_cpu = device_fused && buft_layer &&
+                ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                ggml_backend_buft_is_host(buft_layer);
+
+            if (device_fused != device_layer && !is_cpu_accel && !is_host_shared_cpu) {
                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                         "is assigned to device %s (usually due to missing support)\n",
                         func, node.il,
