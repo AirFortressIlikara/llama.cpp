@@ -1852,7 +1852,7 @@ static bool lg200_compute_1d_swiglu(struct ggml_tensor * node) {
 }
 
 static bool lg200_supports_fa_w8a8(const struct ggml_tensor * op) {
-    if (!env_flag("LG200_FA_W8A8", false)) return false;
+    if (!env_flag("LG200_FA_W8A8", true)) return false;
     if (!op || op->op != GGML_OP_FLASH_ATTN_EXT) return false;
     const struct ggml_tensor * q = op->src[0];
     const struct ggml_tensor * k = op->src[1];
