@@ -1851,6 +1851,47 @@ static bool lg200_compute_1d_swiglu(struct ggml_tensor * node) {
     return lggpu_swiglu_f32(dst, g, u, nc);
 }
 
+static bool lg200_supports_fa_w8a8(const struct ggml_tensor * op) {
+    if (!env_flag("LG200_FA_W8A8", false)) return false;
+    if (!op || op->op != GGML_OP_FLASH_ATTN_EXT) return false;
+    const struct ggml_tensor * q = op->src[0];
+    const struct ggml_tensor * k = op->src[1];
+    const struct ggml_tensor * v = op->src[2];
+    const struct ggml_tensor * mask = op->src[3];
+    const struct ggml_tensor * sinks = op->src[4];
+    if (!q || !k || !v || sinks != nullptr) return false;
+    if (q->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) return false;
+    if ((k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32) ||
+        (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_F32)) return false;
+    if (mask && mask->type != GGML_TYPE_F16) return false;
+    if (q->ne[3] != 1 || k->ne[3] != 1 || v->ne[3] != 1) return false;
+    if (q->ne[0] != 128 || v->ne[0] != 128) return false;
+    if (k->ne[2] <= 0 || (q->ne[2] % k->ne[2]) != 0) return false;
+    if (q->ne[1] < 256 || (q->ne[1] % 64) != 0 || k->ne[1] < 64 || (k->ne[1] % 64) != 0) return false;
+    if (k->ne[1] > 2048) return false;
+    float max_bias = 0.0f, logit_softcap = 0.0f;
+    std::memcpy(&max_bias, (const float *)op->op_params + 1, sizeof(float));
+    std::memcpy(&logit_softcap, (const float *)op->op_params + 2, sizeof(float));
+    return max_bias == 0.0f && logit_softcap == 0.0f;
+}
+
+static bool lg200_compute_fa_w8a8(const struct ggml_tensor * op) {
+    const struct ggml_tensor * q = op->src[0];
+    const struct ggml_tensor * k = op->src[1];
+    const struct ggml_tensor * v = op->src[2];
+    const struct ggml_tensor * mask = op->src[3];
+    float scale = 1.0f;
+    std::memcpy(&scale, (const float *)op->op_params + 0, sizeof(float));
+    return lggpu_attn_prefill_w8a8(
+        q->ne[1], k->ne[1], q->ne[2], k->ne[2], q->ne[0], scale,
+        static_cast<const float *>(q->data), q->nb[1], q->nb[2],
+        k->data, k->nb[1], k->nb[2], k->type == GGML_TYPE_F16,
+        v->data, v->nb[1], v->nb[2], v->type == GGML_TYPE_F16,
+        mask ? static_cast<const uint16_t *>(mask->data) : nullptr,
+        mask ? mask->nb[1] : 0u,
+        static_cast<float *>(op->data), op->nb[1], op->nb[2]);
+}
+
 static enum ggml_status lg200_graph_compute(ggml_backend_t, struct ggml_cgraph * cgraph) {
     const uint64_t gt0 = prof_now_ns();
     // Instrumentation only: count MUL_MAT dispatches per graph and how many of
@@ -1906,6 +1947,13 @@ static enum ggml_status lg200_graph_compute(ggml_backend_t, struct ggml_cgraph *
             g_prof.host_ns += prof_now_ns() - ht0;
             g_prof.host_cnt++;
             if (!ok) return GGML_STATUS_FAILED;
+            prev_was_mm = false;
+            continue;
+        }
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) {
+            if (!lg200_compute_fa_w8a8(node)) {
+                return GGML_STATUS_FAILED;
+            }
             prev_was_mm = false;
             continue;
         }
@@ -2023,6 +2071,9 @@ static bool lg200_supports_buft(ggml_backend_dev_t, ggml_backend_buffer_type_t b
 
 static bool lg200_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
     if (lg200_op_is_view_like(op->op)) {
+        return true;
+    }
+    if (lg200_supports_fa_w8a8(op)) {
         return true;
     }
     if (env_flag("LG200_FUSE_FFN", true) && lg200_is_supported_ffn_op(dev, op)) {
