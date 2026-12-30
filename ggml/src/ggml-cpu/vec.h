@@ -1541,11 +1541,16 @@ inline static __m128 ggml_v_expf(__m128 x) {
 }
 
 // computes silu x/(1+exp(-x)) in single precision vector
+// Uses vfrecip.s + 1 Newton-Raphson step instead of high-latency vfdiv.s.
 inline static __m128 ggml_v_silu(__m128 x) {
     const __m128 one = __lsx_vreplfr2vr_s(1.0f);
+    const __m128 two = __lsx_vreplfr2vr_s(2.0f);
     const __m128 neg_x = __lsx_vfsub_s(__lsx_vreplfr2vr_s(0.0f), x);
-    const __m128 exp_neg_x = ggml_v_expf(neg_x);
-    return __lsx_vfdiv_s(x, __lsx_vfadd_s(one, exp_neg_x));
+    const __m128 exp_neg_x = __lsx_vfmin_s(ggml_v_expf(neg_x), __lsx_vreplfr2vr_s(1e20f));
+    const __m128 d = __lsx_vfadd_s(one, exp_neg_x);
+    __m128 r = __lsx_vfrecip_s(d);
+    r = __lsx_vfmul_s(r, __lsx_vfmadd_s(__lsx_vfsub_s(__lsx_vreplfr2vr_s(0.0f), d), r, two));
+    return __lsx_vfmul_s(x, r);
 }
 
 // gelu_quick(x) = x / (1 + exp(-1.702 x)); x stays the numerator so it cannot overflow

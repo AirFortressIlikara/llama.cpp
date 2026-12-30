@@ -9366,7 +9366,27 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                     const ggml_fp16_t * mp_row = (const ggml_fp16_t *)((const char *) mask->data + (iq1 + tq)*mask->nb[1] + (iq2%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]);
                     const float   * bias_row = bias      ? (const float   *) ((const char *) bias->data      + (iq3*neq1 + iq1 + tq)*bias->nb[2] + iq2*bias->nb[1]) : nullptr;
                     const int32_t * bins     = bias_idxs ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + iq1 + tq)*bias_idxs->nb[1]) : nullptr;
-                    for (int tk = 0; tk < kv_tile; tk++) {
+                    int tk = 0;
+#if defined(__loongarch_sx)
+                    if (!bias_row) {
+                        const __m128 vslope = __lsx_vreplfr2vr_s(slope);
+                        const __m128 vneg_inf = __lsx_vreplfr2vr_s(-INFINITY);
+                        for (; tk + 7 < kv_tile; tk += 8) {
+                            const __m128i h = __lsx_vld((const void *)(mp_row + ic + tk), 0);
+                            const __m128 v0 = __lsx_vfmul_s(__lsx_vfcvtl_s_h(h), vslope);
+                            const __m128 v1 = __lsx_vfmul_s(__lsx_vfcvth_s_h(h), vslope);
+                            __lsx_vst((__m128i)v0, mask32 + tq * KV_TILE_SZ + tk, 0);
+                            __lsx_vst((__m128i)v1, mask32 + tq * KV_TILE_SZ + tk + 4, 0);
+                            const __m128i eq0 = __lsx_vfcmp_ceq_s(v0, vneg_inf);
+                            const __m128i eq1 = __lsx_vfcmp_ceq_s(v1, vneg_inf);
+                            const int m0 = __lsx_vpickve2gr_w(__lsx_vmskltz_w(eq0), 0) & 0xf;
+                            const int m1 = __lsx_vpickve2gr_w(__lsx_vmskltz_w(eq1), 0) & 0xf;
+                            if ((m0 | m1) != 0) has_neg_inf = true;
+                            if ((m0 & m1) != 0xf) can_skip = false;
+                        }
+                    }
+#endif
+                    for (; tk < kv_tile; tk++) {
                         float m = GGML_CPU_FP16_TO_FP32(mp_row[ic + tk]);
                         if (bias_row) {
                             GGML_ASSERT(bins[ic + tk] >= 0 && bins[ic + tk] < n_bins);
