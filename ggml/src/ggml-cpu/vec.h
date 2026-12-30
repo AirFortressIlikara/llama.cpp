@@ -1506,7 +1506,56 @@ inline static vfloat32m2_t ggml_v_gelu_quick_m2(vfloat32m2_t x, int vl) {
     return __riscv_vfdiv_vv_f32m2(x, __riscv_vfadd_vf_f32m2(exp_cx, 1.0f, vl), vl);
 }
 
-#endif // __ARM_NEON / __AVX2__ / __SSE2__ / __VXE__ / __riscv_v
+#elif defined(__loongarch_sx)
+
+// numbers above 88.38 will flush to infinity
+// numbers beneath -103.97 will flush to zero
+inline static __m128 ggml_v_expf(__m128 x) {
+    const __m128 r = __lsx_vreplfr2vr_s(0x1.8p23f);
+    const __m128 z = __lsx_vfmadd_s(x, __lsx_vreplfr2vr_s(0x1.715476p+0f), r);
+    const __m128 n = __lsx_vfsub_s(z, r);
+    const __m128 b = __lsx_vfmadd_s(
+        n, __lsx_vreplfr2vr_s(-0x1.7f7d1cp-20f),
+        __lsx_vfmadd_s(n, __lsx_vreplfr2vr_s(-0x1.62e4p-1f), x));
+    const __m128i e = __lsx_vslli_w((__m128i)z, 23);
+    const __m128 k = (__m128)__lsx_vadd_w(e, (__m128i)__lsx_vreplfr2vr_s(1.0f));
+    const __m128 abs_n = (__m128)__lsx_vand_v((__m128i)n, __lsx_vreplgr2vr_w(0x7fffffff));
+    const __m128i c = __lsx_vfcmp_clt_s(__lsx_vreplfr2vr_s(126.0f), abs_n);
+    const __m128 u = __lsx_vfmul_s(b, b);
+    const __m128 p1 = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(0x1.0e4020p-7f), b, __lsx_vreplfr2vr_s(0x1.573e2ep-5f));
+    const __m128 p2 = __lsx_vfmadd_s(__lsx_vreplfr2vr_s(0x1.555e66p-3f), b, __lsx_vreplfr2vr_s(0x1.fffdb6p-2f));
+    const __m128 j = __lsx_vfmadd_s(
+        __lsx_vfmadd_s(p1, u, p2), u, __lsx_vfmul_s(__lsx_vreplfr2vr_s(0x1.ffffecp-1f), b));
+    const __m128 fast = __lsx_vfmadd_s(j, k, k);
+    if (!__lsx_vpickve2gr_w(__lsx_vmskltz_w(c), 0)) {
+        return fast;
+    }
+    const __m128i g = __lsx_vand_v(
+        __lsx_vfcmp_cle_s(n, __lsx_vreplfr2vr_s(0.0f)), __lsx_vreplgr2vr_w((int)0x82000000u));
+    const __m128 s1 = (__m128)__lsx_vadd_w(g, __lsx_vreplgr2vr_w(0x7f000000));
+    const __m128 s2 = (__m128)__lsx_vsub_w(e, g);
+    const __m128i d = __lsx_vfcmp_clt_s(__lsx_vreplfr2vr_s(192.0f), abs_n);
+    const __m128 mid = __lsx_vfmul_s(__lsx_vfmadd_s(s2, j, s2), s1);
+    const __m128 cmid = (__m128)__lsx_vbitsel_v((__m128i)fast, (__m128i)mid, c);
+    return (__m128)__lsx_vbitsel_v((__m128i)cmid, (__m128i)__lsx_vfmul_s(s1, s1), d);
+}
+
+// computes silu x/(1+exp(-x)) in single precision vector
+inline static __m128 ggml_v_silu(__m128 x) {
+    const __m128 one = __lsx_vreplfr2vr_s(1.0f);
+    const __m128 neg_x = __lsx_vfsub_s(__lsx_vreplfr2vr_s(0.0f), x);
+    const __m128 exp_neg_x = ggml_v_expf(neg_x);
+    return __lsx_vfdiv_s(x, __lsx_vfadd_s(one, exp_neg_x));
+}
+
+// gelu_quick(x) = x / (1 + exp(-1.702 x)); x stays the numerator so it cannot overflow
+inline static __m128 ggml_v_gelu_quick(__m128 x) {
+    const __m128 one = __lsx_vreplfr2vr_s(1.0f);
+    const __m128 exp_cx = ggml_v_expf(__lsx_vfmul_s(x, __lsx_vreplfr2vr_s(GELU_QUICK_COEF)));
+    return __lsx_vfdiv_s(x, __lsx_vfadd_s(one, exp_cx));
+}
+
+#endif // __ARM_NEON / __AVX2__ / __SSE2__ / __VXE__ / __riscv_v / __loongarch_sx
 
 inline static void ggml_vec_silu_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {

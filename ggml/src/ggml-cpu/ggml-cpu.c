@@ -3765,6 +3765,17 @@ void ggml_cpu_fp16_to_fp32(const ggml_fp16_t * x, float * y, int64_t n) {
         __riscv_vse32_v_f32m4(y + i, ay0, vl);
     }
 
+#elif defined(__loongarch_sx)
+    for (; i + 7 < n; i += 8) {
+        __m128i h = __lsx_vld((const void *)(x + i), 0);
+        __lsx_vst((__m128i)__lsx_vfcvtl_s_h(h), y + i, 0);
+        __lsx_vst((__m128i)__lsx_vfcvth_s_h(h), y + i + 4, 0);
+    }
+    for (; i + 3 < n; i += 4) {
+        __m128i h = __lsx_vldrepl_d((const void *)(x + i), 0);
+        __lsx_vst((__m128i)__lsx_vfcvtl_s_h(h), y + i, 0);
+    }
+
 #endif
 
     for (; i < n; ++i) {

@@ -527,6 +527,10 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
         vfloat32m2_t vy = ggml_v_silu_m2(vx, vl);
         __riscv_vse32_v_f32m2(&y[i], vy, vl);
     }
+#elif defined(__loongarch_sx)
+    for (; i + 3 < n; i += 4) {
+        __lsx_vst((__m128i)ggml_v_silu((__m128)__lsx_vld(x + i, 0)), y + i, 0);
+    }
 #endif
     for (; i < n; ++i) {
         y[i] = ggml_silu_f32(x[i]);
@@ -568,6 +572,12 @@ void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * 
         vfloat32m2_t vg = __riscv_vle32_v_f32m2(&g[i], vl);
         vfloat32m2_t vy = __riscv_vfmul_vv_f32m2(ggml_v_silu_m2(vx, vl), vg, vl);
         __riscv_vse32_v_f32m2(&y[i], vy, vl);
+    }
+#elif defined(__loongarch_sx)
+    for (; i + 3 < n; i += 4) {
+        const __m128 vx = (__m128)__lsx_vld(x + i, 0);
+        const __m128 vg = (__m128)__lsx_vld(g + i, 0);
+        __lsx_vst((__m128i)__lsx_vfmul_s(ggml_v_silu(vx), vg), y + i, 0);
     }
 #endif
     for (; i < n; ++i) {
@@ -805,6 +815,20 @@ ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float 
         vsum = __riscv_vfwredusum_vs_f32m2_f64m1(val, vsum, avl);
     }
     return (ggml_float)__riscv_vfmv_f_s_f64m1_f64(vsum);
+#elif defined(__loongarch_sx)
+    const __m128 vmax = __lsx_vreplfr2vr_s(max);
+    __m128 vsum = __lsx_vreplfr2vr_s(0.0f);
+    for (; i + 3 < n; i += 4) {
+        const __m128 vx = (__m128)__lsx_vld(x + i, 0);
+        const __m128 val = ggml_v_expf(__lsx_vfsub_s(vx, vmax));
+        __lsx_vst((__m128i)val, y + i, 0);
+        vsum = __lsx_vfadd_s(vsum, val);
+    }
+    __m128 tmp = __lsx_vfadd_s(vsum, (__m128)__lsx_vshuf4i_w((__m128i)vsum, 0x0E));
+    tmp = __lsx_vfadd_s(tmp, (__m128)__lsx_vshuf4i_w((__m128i)tmp, 0x01));
+    float s0 = 0.0f;
+    __lsx_vstelm_w((__m128i)tmp, &s0, 0, 0);
+    sum = (ggml_float)s0;
 #endif
     for (; i < n; ++i) {
         float val = expf(x[i] - max);

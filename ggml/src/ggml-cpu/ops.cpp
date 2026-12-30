@@ -9396,7 +9396,24 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
                 const char * k_data = (const char *)k->data + kv_row(ic + tk)*nbk1 + ik2*nbk2 + ik3*nbk3;
                 if (k_type == GGML_TYPE_F16) {
                     const ggml_fp16_t * k_f16 = (const ggml_fp16_t *)k_data;
-                    for (int64_t dk = 0; dk < DK; dk++) {
+                    int64_t dk = 0;
+#if defined(__loongarch_sx)
+                    for (; dk + 7 < DK; dk += 8) {
+                        const __m128i h = __lsx_vld((const void *)(k_f16 + dk), 0);
+                        const __m128i lo = (__m128i)__lsx_vfcvtl_s_h(h);
+                        const __m128i hi = (__m128i)__lsx_vfcvth_s_h(h);
+                        float * dst_k = K_f32 + dk * KV_TILE_SZ + tk;
+                        __lsx_vstelm_w(lo, dst_k + 0 * KV_TILE_SZ, 0, 0);
+                        __lsx_vstelm_w(lo, dst_k + 1 * KV_TILE_SZ, 0, 1);
+                        __lsx_vstelm_w(lo, dst_k + 2 * KV_TILE_SZ, 0, 2);
+                        __lsx_vstelm_w(lo, dst_k + 3 * KV_TILE_SZ, 0, 3);
+                        __lsx_vstelm_w(hi, dst_k + 4 * KV_TILE_SZ, 0, 0);
+                        __lsx_vstelm_w(hi, dst_k + 5 * KV_TILE_SZ, 0, 1);
+                        __lsx_vstelm_w(hi, dst_k + 6 * KV_TILE_SZ, 0, 2);
+                        __lsx_vstelm_w(hi, dst_k + 7 * KV_TILE_SZ, 0, 3);
+                    }
+#endif
+                    for (; dk < DK; dk++) {
                         K_f32[dk * KV_TILE_SZ + tk] = GGML_CPU_FP16_TO_FP32(k_f16[dk]);
                     }
                 } else if (k_type == GGML_TYPE_F32) {
